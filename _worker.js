@@ -3413,6 +3413,123 @@ async function handleAdminClusterRequest(request, env, DATABASE, USERNAME, PASSW
         return new Response(JSON.stringify({ success: true, message: 'Channel replication settings saved' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
 
+      if (body.action === 'sync_range') {
+        const startId = parseInt(body.start_id || '0', 10);
+        const endId = parseInt(body.end_id || '0', 10);
+        if (!Number.isInteger(startId) || !Number.isInteger(endId) || startId < 1 || endId < startId || (endId - startId + 1) > 10) {
+          return new Response(JSON.stringify({ success: false, error: 'Invalid range (batch max 10 messages per request)' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+        const cluster = await getClusterConfig(env, DATABASE);
+        if (!cluster.mainChatId || !cluster.backupChatId) {
+          return new Response(JSON.stringify({ success: false, error: 'Configure and save both Main Channel ID and Backup Channel ID first.' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (cluster.mainChatId === cluster.backupChatId) {
+          return new Response(JSON.stringify({ success: false, error: 'Main Channel ID and Backup Channel ID must be different.' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (!cluster.bots || cluster.bots.length === 0) {
+          return new Response(JSON.stringify({ success: false, error: 'No active bot tokens configured.' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        const botToken = cluster.bots[0].token;
+        let copied = 0;
+        let matched = 0;
+        let skipped = 0;
+
+        for (let msgId = startId; msgId <= endId; msgId++) {
+          const copyRes = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: cluster.backupChatId,
+              from_chat_id: cluster.mainChatId,
+              message_id: msgId
+            })
+          });
+          const copyJson = await copyRes.json().catch(() => ({}));
+          if (!copyRes.ok || !copyJson.ok) {
+            if (copyJson.error_code === 429) {
+              return new Response(JSON.stringify({
+                success: true,
+                rate_limited: true,
+                retry_after: Number(copyJson.parameters?.retry_after || 3),
+                next_id: msgId,
+                copied,
+                matched,
+                skipped
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            skipped++;
+            continue;
+          }
+
+          copied++;
+          const backupMsgId = Number(copyJson.result?.message_id || 0);
+
+          // Briefly inspect message caption/file_id via forwardMessage + deleteMessage to link D1 media row
+          try {
+            const fwdRes = await fetch(`https://api.telegram.org/bot${botToken}/forwardMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: cluster.backupChatId,
+                from_chat_id: cluster.mainChatId,
+                message_id: msgId,
+                disable_notification: true
+              })
+            });
+            const fwdJson = await fwdRes.json().catch(() => ({}));
+            if (fwdRes.ok && fwdJson.ok && fwdJson.result) {
+              const m = fwdJson.result;
+              if (m.message_id) {
+                fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ chat_id: cluster.backupChatId, message_id: m.message_id })
+                }).catch(() => {});
+              }
+              const caption = m.caption || '';
+              const urlMatch = caption.match(/https?:\/\/[^\s"'<>]+/i);
+              const matchedUrl = urlMatch ? urlMatch[0] : '';
+              const fileId = m.document?.file_id || m.video?.file_id || m.audio?.file_id || (Array.isArray(m.photo) && m.photo.length ? m.photo[m.photo.length - 1].file_id : '');
+
+              let updated = false;
+              if (matchedUrl) {
+                const res1 = await DATABASE.prepare(`
+                  UPDATE media
+                  SET tg_chat_id = COALESCE(NULLIF(tg_chat_id, ''), ?),
+                      tg_message_id = CASE WHEN tg_message_id > 0 THEN tg_message_id ELSE ? END,
+                      backup_chat_id = ?,
+                      backup_message_id = ?
+                  WHERE url = ?
+                `).bind(cluster.mainChatId, msgId, cluster.backupChatId, backupMsgId, matchedUrl).run();
+                if (res1?.meta?.changes > 0) updated = true;
+              }
+              if (!updated && fileId) {
+                const res2 = await DATABASE.prepare(`
+                  UPDATE media
+                  SET tg_chat_id = COALESCE(NULLIF(tg_chat_id, ''), ?),
+                      tg_message_id = CASE WHEN tg_message_id > 0 THEN tg_message_id ELSE ? END,
+                      backup_chat_id = ?,
+                      backup_message_id = ?
+                  WHERE fileId = ?
+                `).bind(cluster.mainChatId, msgId, cluster.backupChatId, backupMsgId, fileId).run();
+                if (res2?.meta?.changes > 0) updated = true;
+              }
+              if (updated) matched++;
+            }
+          } catch {}
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          rate_limited: false,
+          next_id: endId + 1,
+          copied,
+          matched,
+          skipped
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
       return new Response(JSON.stringify({ success: false, error: 'Unknown action' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
     } catch (err) {
       return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
@@ -4391,6 +4508,52 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
       }
     }
 
+    async function syncClusterRange() {
+      const startId = parseInt(document.getElementById('sync-start-id').value, 10);
+      const endId = parseInt(document.getElementById('sync-end-id').value, 10);
+      const statusEl = document.getElementById('sync-range-status');
+      const btn = document.getElementById('sync-range-btn');
+      if (!Number.isInteger(startId) || !Number.isInteger(endId) || startId < 1 || endId < startId) {
+        return alert('Enter valid Start and End message IDs (e.g. 90 to 421).');
+      }
+      if (!confirm('Copy messages ' + startId + ' to ' + endId + ' from Main Channel to Backup Channel and link them in D1?')) return;
+
+      btn.disabled = true;
+      btn.textContent = 'Syncing...';
+      let cur = startId;
+      let totalCopied = 0;
+      let totalMatched = 0;
+      let totalSkipped = 0;
+      try {
+        while (cur <= endId) {
+          const batchEnd = Math.min(endId, cur + 9);
+          statusEl.textContent = 'Syncing messages ' + cur + ' - ' + batchEnd + ' of ' + endId + ' (Copied: ' + totalCopied + ', Linked in D1: ' + totalMatched + ', Skipped: ' + totalSkipped + ')...';
+          const res = await fetch('/admin/api/cluster', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'sync_range', start_id: cur, end_id: batchEnd })
+          });
+          const data = await res.json();
+          if (!data.success) throw new Error(data.error || 'Sync failed');
+          totalCopied += data.copied || 0;
+          totalMatched += data.matched || 0;
+          totalSkipped += data.skipped || 0;
+          cur = data.next_id || (batchEnd + 1);
+          if (data.rate_limited) {
+            const waitSec = Math.max(1, Number(data.retry_after || 3));
+            statusEl.textContent = 'Telegram rate limit: waiting ' + waitSec + 's before resuming at #' + cur + '...';
+            await new Promise(function(r) { setTimeout(r, waitSec * 1000); });
+          }
+        }
+        statusEl.textContent = 'Done! Copied: ' + totalCopied + ' | Linked in D1: ' + totalMatched + ' | Skipped: ' + totalSkipped;
+      } catch (err) {
+        statusEl.textContent = 'Stopped at #' + cur + ': ' + err.message + ' (Copied: ' + totalCopied + ', Linked: ' + totalMatched + ')';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sync Range to Backup Channel';
+      }
+    }
+
     let currentBackupFolderId = 0;
     async function loadDeviceBackups(folderId = 0, query = '') {
       currentBackupFolderId = folderId;
@@ -4803,6 +4966,18 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
               </tbody>
             </table>
           </div>
+        </div>
+
+        <!-- Backfill Old Messages to Backup Channel -->
+        <div class="token-card">
+          <h3>Backfill Existing Main Channel Messages to Backup Channel</h3>
+          <p>Copy historical messages from your Main Channel to your Backup Channel (e.g. messages <code>90</code> to <code>421</code> from <code>t.me/c/4472369244/...</code>) and link them in D1 for multi-bot failover. Save both Channel IDs above first.</p>
+          <div class="token-form">
+            <input type="number" id="sync-start-id" class="token-input" value="90" min="1" placeholder="Start Msg ID (e.g. 90)" style="max-width: 180px;" />
+            <input type="number" id="sync-end-id" class="token-input" value="421" min="1" placeholder="End Msg ID (e.g. 421)" style="max-width: 180px;" />
+            <button id="sync-range-btn" class="btn-primary" onclick="syncClusterRange()">Sync Range to Backup Channel</button>
+          </div>
+          <div id="sync-range-status" style="margin-top: 10px; font-size: 12px; color: #57606a;"></div>
         </div>
       </div>
     </div>

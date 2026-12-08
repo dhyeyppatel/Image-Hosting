@@ -1,0 +1,18 @@
+name = "media-hosting"
+main = "_worker.js"
+compatibility_date = "2026-08-19"
+keep_vars = true
+
+# Cloudflare D1 Database Binding
+[[d1_databases]]
+binding = "DATABASE"
+database_name = "commonthread_db"
+database_id = "73dc9182-592c-4623-b301-d2d32a7f92ad"
+
+# Worker Observability Logs
+[observability]
+enabled = true
+
+# Auto-purge "Recently Deleted" device backup items after 7 days
+[triggers]
+crons = ["0 */6 * * *"]

@@ -18,6 +18,31 @@ TG_CHAT_ID = os.environ.get('TG_CHAT_ID', '').strip()
 def index():
     return "Bot is running"
 
+@app.route('/api/web-upload', methods=['POST'])
+def web_upload():
+    """Proxy public web UI uploads through Vercel using server-side CF_API_KEY."""
+    if 'file' not in request.files:
+        return jsonify({"success": False, "error": "Missing file parameter"}), 400
+
+    uploaded = request.files['file']
+    headers = {}
+    if CF_API_KEY:
+        headers['X-API-Key'] = CF_API_KEY
+
+    try:
+        upstream = requests.post(
+            f"https://{CF_DOMAIN}/api/upload",
+            files={'file': (uploaded.filename or 'upload.bin', uploaded.stream, uploaded.mimetype or 'application/octet-stream')},
+            headers=headers,
+            timeout=60,
+        )
+        try:
+            return jsonify(upstream.json()), upstream.status_code
+        except Exception:
+            return upstream.text, upstream.status_code
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 502
+
 @app.route('/webhook', methods=['POST'])
 def webhook():
     update = request.get_json()

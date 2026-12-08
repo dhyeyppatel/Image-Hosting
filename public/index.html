@@ -22,7 +22,7 @@
         </div>
         <span class="font-bold text-lg tracking-tight">CommonThread</span>
       </a>
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3 justify-end">
         <a href="/pricing" class="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium border border-zinc-800 transition flex items-center gap-1.5">
           <span class="iconify text-orange-400" data-icon="lucide:credit-card"></span>
           <span>Pricing</span>
@@ -66,15 +66,9 @@
           <p class="text-base font-semibold text-white">Click to browse or drag & drop any file</p>
           <p class="text-xs text-zinc-400 mt-1">Supports any media up to 20MB</p>
         </div>
-        <button type="button" onclick="document.getElementById('file-input').click()" class="mt-2 px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition">
+        <button type="button" onclick="event.stopPropagation(); document.getElementById('file-input').click()" class="mt-2 px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition">
           Select File
         </button>
-      </div>
-
-      <!-- Optional Developer API Key for testing -->
-      <div class="flex items-center gap-2 px-1">
-        <span class="iconify text-zinc-500 text-sm" data-icon="lucide:key"></span>
-        <input type="text" id="api-key-input" placeholder="Developer API Token (optional - leave blank if not configured)" class="bg-zinc-950/60 border border-zinc-800 rounded-xl px-3 py-1.5 text-xs mono text-zinc-300 w-full focus:outline-none focus:border-orange-500/50" />
       </div>
 
       <!-- Upload Progress -->
@@ -99,7 +93,7 @@
         </div>
         <div class="flex gap-2">
           <input type="text" id="res-url" readonly class="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs mono text-zinc-200 focus:outline-none" />
-          <button onclick="copyDirectUrl()" class="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition flex items-center gap-1">
+          <button type="button" onclick="copyDirectUrl()" class="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition flex items-center gap-1">
             <span class="iconify" data-icon="lucide:copy"></span>
             <span id="copy-btn-label">Copy</span>
           </button>
@@ -117,7 +111,7 @@
           <span class="iconify text-orange-400" data-icon="lucide:terminal"></span>
           <span>Upload directly from your app or project</span>
         </h3>
-        <p class="text-xs text-zinc-400">Use our simple REST API <code class="text-zinc-300 mono bg-zinc-800 px-1.5 py-0.5 rounded">POST /api/upload</code> &bull; Free (20MB) or Premium R2 (up to 500MB)</p>
+        <p class="text-xs text-zinc-400">Use our simple REST API <code class="text-zinc-300 mono bg-zinc-800 px-1.5 py-0.5 rounded">POST /api/upload</code> &bull; Free (20MB) or Premium (100MB / 500MB Multipart)</p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
         <a href="/pricing" class="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-semibold text-xs transition">
@@ -147,6 +141,9 @@
 
     ['dragenter', 'dragover'].forEach(e => dropzone.addEventListener(e, (ev) => { ev.preventDefault(); dropzone.classList.add('border-orange-500'); }));
     ['dragleave', 'drop'].forEach(e => dropzone.addEventListener(e, (ev) => { ev.preventDefault(); dropzone.classList.remove('border-orange-500'); }));
+    dropzone.addEventListener('click', (ev) => {
+      if (!ev.target.closest('button')) fileInput.click();
+    });
     dropzone.addEventListener('drop', (ev) => {
       if (ev.dataTransfer.files && ev.dataTransfer.files.length) uploadFile(ev.dataTransfer.files[0]);
     });
@@ -173,14 +170,18 @@
       const fd = new FormData();
       fd.append('file', file);
 
-      const apiKey = document.getElementById('api-key-input').value.trim();
-      const headers = {};
-      if (apiKey) {
-        headers['X-API-Key'] = apiKey;
-      }
-
       try {
-        const res = await fetch(API_BASE + '/api/upload', { method: 'POST', body: fd, headers });
+        let res;
+        // Prefer Vercel server proxy (/api/web-upload, injects CF_API_KEY env var) for <= 4MB;
+        // fallback directly to /upload (supports up to 20MB without asking user for a key).
+        if (!API_BASE && file.size <= 4 * 1024 * 1024) {
+          res = await fetch('/api/web-upload', { method: 'POST', body: fd });
+          if (!res.ok && (res.status === 404 || res.status === 405 || res.status === 413 || res.status >= 500)) {
+            res = await fetch('/upload', { method: 'POST', body: fd });
+          }
+        } else {
+          res = await fetch(API_BASE + '/upload', { method: 'POST', body: fd });
+        }
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
 

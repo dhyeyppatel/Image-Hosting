@@ -1,7 +1,13 @@
+import { handleBackupRoutes, handleBackupScheduled } from './tgbackup.js';
+
 export default {
-  async fetch(request, env) {
+  async scheduled(event, env, ctx) {
+    await handleBackupScheduled(event, env, ctx);
+  },
+
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
-      const reqHeaders = request.headers.get('Access-Control-Request-Headers') || 'Content-Type, Authorization, X-API-Key';
+      const reqHeaders = request.headers.get('Access-Control-Request-Headers') || 'Content-Type, Authorization, X-API-Key, X-Access-Key';
       return new Response(null, {
         headers: {
           'Access-Control-Allow-Origin': '*',
@@ -13,7 +19,7 @@ export default {
     }
 
     try {
-      const response = await this.handleRequest(request, env);
+      const response = await this.handleRequest(request, env, ctx);
       const newResponse = new Response(response.body, response);
       newResponse.headers.set('Access-Control-Allow-Origin', '*');
       return newResponse;
@@ -26,7 +32,7 @@ export default {
     }
   },
 
-  async handleRequest(request, env) {
+  async handleRequest(request, env, ctx) {
     const url = new URL(request.url);
     const pathname = url.pathname;
     const domain = env.DOMAIN || url.host;
@@ -48,6 +54,28 @@ export default {
     // Route: Direct redirect for /v/:id to raw file
     if (pathname.startsWith('/v/')) {
       return await handleViewerRedirect(request, DATABASE, domain);
+    }
+
+    // R2 Multipart Upload API (for >100MB files when token has r2_multipart enabled)
+    if (pathname === '/api/upload/init') {
+      return request.method === 'POST'
+        ? await handleR2MultipartInit(request, env, domain)
+        : new Response(JSON.stringify({ success: false, error: 'Method Not Allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (pathname === '/api/upload/part') {
+      return (request.method === 'POST' || request.method === 'PUT')
+        ? await handleR2MultipartPart(request, env)
+        : new Response(JSON.stringify({ success: false, error: 'Method Not Allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (pathname === '/api/upload/complete') {
+      return request.method === 'POST'
+        ? await handleR2MultipartComplete(request, env)
+        : new Response(JSON.stringify({ success: false, error: 'Method Not Allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (pathname === '/api/upload/abort') {
+      return request.method === 'POST'
+        ? await handleR2MultipartAbort(request, env)
+        : new Response(JSON.stringify({ success: false, error: 'Method Not Allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
     }
 
     // PRIMARY ROUTE: Developer API (POST /api/upload)
@@ -76,7 +104,7 @@ export default {
 
     // Route: Delete API with delete_token or Admin Auth
     if (pathname === '/api/delete') {
-      return await handleApiDeleteRequest(request, DATABASE, USERNAME, PASSWORD);
+      return await handleApiDeleteRequest(request, env, DATABASE, USERNAME, PASSWORD);
     }
 
     // Route: Telegram Bot Media Registration (from Vercel webhook)
@@ -137,9 +165,16 @@ export default {
       }
       return new Response('Method Not Allowed', { status: 405 });
     }
-    if (pathname === '/delete-images') {
-      return await handleDeleteImagesRequest(request, DATABASE, USERNAME, PASSWORD);
+    if (pathname === '/admin/api/cluster') {
+      return await handleAdminClusterRequest(request, env, DATABASE, USERNAME, PASSWORD);
     }
+    if (pathname === '/delete-images') {
+      return await handleDeleteImagesRequest(request, env, DATABASE, USERNAME, PASSWORD);
+    }
+
+    // Merged TGbackup Routes (/backup, /api/backup*, /api/verify-chat, /telegram-webhook, /admin/api/backups*)
+    const backupRes = await handleBackupRoutes(request, env, ctx, { USERNAME, PASSWORD, authenticate });
+    if (backupRes) return backupRes;
 
     // Default: Direct Media Delivery & Streaming
     return await handleImageRequest(request, env);
@@ -245,28 +280,62 @@ async function ensureApiKeysTable(DATABASE) {
         name TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         active INTEGER DEFAULT 1,
+        status TEXT DEFAULT 'active',
         uploads_count INTEGER DEFAULT 0,
         is_premium INTEGER DEFAULT 0,
-        max_size_mb INTEGER DEFAULT 20
+        max_size_mb INTEGER DEFAULT 20,
+        browser_cache_ttl INTEGER DEFAULT 300,
+        r2_multipart INTEGER DEFAULT 0
       )
     `).run();
   } catch (err) {
     // Graceful fallback if table exists
   }
 
+  try {
+    await DATABASE.prepare(`
+      CREATE TABLE IF NOT EXISTS bot_pool (
+        bot_id TEXT PRIMARY KEY,
+        token TEXT NOT NULL,
+        username TEXT DEFAULT '',
+        active INTEGER DEFAULT 1,
+        created_at INTEGER NOT NULL
+      )
+    `).run();
+  } catch (err) {}
+  try {
+    await DATABASE.prepare(`
+      CREATE TABLE IF NOT EXISTS channel_config (
+        id TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `).run();
+  } catch (err) {}
+
   // Run column migrations safely on existing tables
-  try {
-    await DATABASE.prepare('ALTER TABLE api_keys ADD COLUMN is_premium INTEGER DEFAULT 0').run();
-  } catch (err) {}
-  try {
-    await DATABASE.prepare('ALTER TABLE api_keys ADD COLUMN max_size_mb INTEGER DEFAULT 20').run();
-  } catch (err) {}
-  try {
-    await DATABASE.prepare("ALTER TABLE media ADD COLUMN storage_type TEXT DEFAULT 'telegram'").run();
-  } catch (err) {}
+  const alterStmts = [
+    'ALTER TABLE api_keys ADD COLUMN is_premium INTEGER DEFAULT 0',
+    'ALTER TABLE api_keys ADD COLUMN max_size_mb INTEGER DEFAULT 20',
+    'ALTER TABLE api_keys ADD COLUMN browser_cache_ttl INTEGER DEFAULT 300',
+    "ALTER TABLE api_keys ADD COLUMN status TEXT DEFAULT 'active'",
+    'ALTER TABLE api_keys ADD COLUMN r2_multipart INTEGER DEFAULT 0',
+    "ALTER TABLE media ADD COLUMN storage_type TEXT DEFAULT 'telegram'",
+    "ALTER TABLE media ADD COLUMN api_key TEXT DEFAULT ''",
+    "ALTER TABLE media ADD COLUMN bot_id TEXT DEFAULT ''",
+    "ALTER TABLE media ADD COLUMN tg_chat_id TEXT DEFAULT ''",
+    'ALTER TABLE media ADD COLUMN tg_message_id INTEGER DEFAULT 0',
+    "ALTER TABLE media ADD COLUMN backup_chat_id TEXT DEFAULT ''",
+    'ALTER TABLE media ADD COLUMN backup_message_id INTEGER DEFAULT 0'
+  ];
+  for (const sql of alterStmts) {
+    try {
+      await DATABASE.prepare(sql).run();
+    } catch (err) {}
+  }
 }
 
-async function validateApiKey(request, env, extraKey = null) {
+async function validateApiKey(request, env, extraKey = null, incrementCount = true) {
   const DATABASE = env.DATABASE;
 
   // 1. Collect all env-configured keys (support single or comma-separated tokens)
@@ -313,19 +382,36 @@ async function validateApiKey(request, env, extraKey = null) {
     try {
       await ensureApiKeysTable(DATABASE);
       if (candidate) {
-        const row = await DATABASE.prepare('SELECT key, name, active, is_premium, max_size_mb FROM api_keys WHERE key = ?').bind(candidate).first();
-        if (row && row.active === 1) {
-          // Asynchronously increment upload counter
-          DATABASE.prepare('UPDATE api_keys SET uploads_count = uploads_count + 1 WHERE key = ?').bind(candidate).run().catch(() => {});
-          const isPremium = row.is_premium === 1;
-          const maxSizeMb = isPremium ? (row.max_size_mb && row.max_size_mb > 20 ? row.max_size_mb : 500) : 20;
-          return {
-            valid: true,
-            name: row.name,
-            key: candidate,
-            is_premium: isPremium ? 1 : 0,
-            max_size_mb: maxSizeMb
-          };
+        const row = await DATABASE.prepare('SELECT key, name, active, status, is_premium, max_size_mb, browser_cache_ttl, r2_multipart FROM api_keys WHERE key = ?').bind(candidate).first();
+        if (row) {
+          const st = String(row.status || (row.active === 1 ? 'active' : row.active === -1 ? 'banned' : 'hold')).toLowerCase();
+          if (st === 'banned' || row.active === -1) {
+            return { valid: false, statusCode: 403, error: 'API key has been banned by administrator.' };
+          }
+          if (st === 'hold' || row.active === 0) {
+            return { valid: false, statusCode: 403, error: 'API key is temporarily on hold. Contact administrator.' };
+          }
+          if (row.active === 1 && st === 'active') {
+            if (incrementCount) {
+              DATABASE.prepare('UPDATE api_keys SET uploads_count = uploads_count + 1 WHERE key = ?').bind(candidate).run().catch(() => {});
+            }
+            const isPremium = row.is_premium === 1;
+            const r2Multipart = row.r2_multipart === 1 ? 1 : 0;
+            // Single-request upload is capped at 100 MB (Cloudflare Workers Free/Pro edge limit)
+            const singleMaxMb = isPremium ? Math.min(100, row.max_size_mb && row.max_size_mb > 20 ? row.max_size_mb : 100) : 20;
+            const multipartMaxMb = isPremium && r2Multipart ? (row.max_size_mb && row.max_size_mb > 100 ? row.max_size_mb : 500) : singleMaxMb;
+            const browserCacheTtl = Number.isFinite(Number(row.browser_cache_ttl)) && row.browser_cache_ttl !== null ? Number(row.browser_cache_ttl) : 300;
+            return {
+              valid: true,
+              name: row.name,
+              key: candidate,
+              is_premium: isPremium ? 1 : 0,
+              r2_multipart: r2Multipart,
+              max_size_mb: singleMaxMb,
+              multipart_max_mb: multipartMaxMb,
+              browser_cache_ttl: browserCacheTtl
+            };
+          }
         }
       }
       // Check if any active keys exist in D1
@@ -470,95 +556,260 @@ function buildTelegramCaption(metadata) {
   return caption;
 }
 
+async function botIdFromToken(token) {
+  const bytes = new TextEncoder().encode(String(token || '').trim());
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash)).slice(0, 6).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function maskBotToken(token) {
+  const s = String(token || '').trim();
+  if (s.length <= 12) return '***';
+  return `${s.slice(0, 8)}...${s.slice(-6)}`;
+}
+
+async function getClusterConfig(env, DATABASE) {
+  const seenTokens = new Set();
+  const bots = [];
+
+  const addToken = async (tok, source, username = '') => {
+    const clean = String(tok || '').trim();
+    if (!clean || seenTokens.has(clean)) return;
+    seenTokens.add(clean);
+    const botId = await botIdFromToken(clean);
+    bots.push({ botId, token: clean, source, username });
+  };
+
+  if (env.TG_BOT_TOKEN) await addToken(env.TG_BOT_TOKEN, 'env');
+  if (env.TG_BOT_TOKENS) {
+    for (const t of String(env.TG_BOT_TOKENS).split(/[\s,]+/)) {
+      if (t.trim()) await addToken(t.trim(), 'env');
+    }
+  }
+
+  let mainChatId = String(env.TG_CHAT_ID || '').trim();
+  let backupChatId = String(env.TG_BACKUP_CHAT_ID || '').trim();
+
+  if (DATABASE) {
+    try {
+      await ensureApiKeysTable(DATABASE);
+      const [botRows, cfgRows] = await Promise.all([
+        DATABASE.prepare('SELECT bot_id, token, username FROM bot_pool WHERE active = 1 ORDER BY created_at ASC').all(),
+        DATABASE.prepare('SELECT id, value FROM channel_config').all()
+      ]);
+      for (const r of (botRows.results || [])) {
+        await addToken(r.token, 'd1', r.username || '');
+      }
+      for (const c of (cfgRows.results || [])) {
+        if (c.id === 'main_chat_id' && c.value) mainChatId = String(c.value).trim();
+        if (c.id === 'backup_chat_id' && c.value) backupChatId = String(c.value).trim();
+      }
+    } catch {}
+  }
+
+  return { bots, mainChatId, backupChatId };
+}
+
 function parseTelegramResponse(responseData, tgFileName) {
   let fileId;
-  if (responseData.result.document) fileId = responseData.result.document.file_id;
-  else if (responseData.result.video) fileId = responseData.result.video.file_id;
-  else if (responseData.result.audio) fileId = responseData.result.audio.file_id;
-  else if (responseData.result.sticker) fileId = responseData.result.sticker.file_id;
-  else if (responseData.result.photo) fileId = responseData.result.photo[responseData.result.photo.length - 1].file_id;
+  const msg = responseData.result;
+  if (msg.document) fileId = msg.document.file_id;
+  else if (msg.video) fileId = msg.video.file_id;
+  else if (msg.audio) fileId = msg.audio.file_id;
+  else if (msg.sticker) fileId = msg.sticker.file_id;
+  else if (msg.photo) fileId = msg.photo[msg.photo.length - 1].file_id;
   else throw new Error('No valid file identifier returned by Telegram');
 
   let resolvedName = tgFileName;
-  if (responseData.result.document && responseData.result.document.file_name) {
-    resolvedName = responseData.result.document.file_name;
-  } else if (responseData.result.video && responseData.result.video.file_name) {
-    resolvedName = responseData.result.video.file_name;
-  } else if (responseData.result.audio && responseData.result.audio.file_name) {
-    resolvedName = responseData.result.audio.file_name;
+  if (msg.document && msg.document.file_name) {
+    resolvedName = msg.document.file_name;
+  } else if (msg.video && msg.video.file_name) {
+    resolvedName = msg.video.file_name;
+  } else if (msg.audio && msg.audio.file_name) {
+    resolvedName = msg.audio.file_name;
   }
-  return { fileId, resolvedName };
+  return { fileId, resolvedName, messageId: msg.message_id || 0 };
 }
 
-async function uploadToTelegram(fileBlob, filename, mimeType, TG_BOT_TOKEN, TG_CHAT_ID, metadata = null) {
-  const uploadFormData = new FormData();
-  uploadFormData.append('chat_id', TG_CHAT_ID);
+async function sendDocumentSingle(fileBlob, tgFileName, mimeType, botToken, chatId, caption) {
+  const buildForm = (withCaption) => {
+    const fd = new FormData();
+    fd.append('chat_id', chatId);
+    if (mimeType.startsWith('image/gif')) {
+      const newFileName = tgFileName.replace(/\.gif$/i, '.jpeg');
+      fd.append('document', new File([fileBlob], newFileName, { type: 'image/jpeg' }));
+    } else {
+      fd.append('document', new File([fileBlob], tgFileName, { type: mimeType }));
+    }
+    if (withCaption && caption) {
+      fd.append('caption', caption);
+      fd.append('parse_mode', 'HTML');
+    }
+    return fd;
+  };
 
-  let tgFileName = filename || 'file.bin';
-  if (mimeType.startsWith('image/gif')) {
-    const newFileName = tgFileName.replace(/\.gif$/i, '.jpeg');
-    const newFile = new File([fileBlob], newFileName, { type: 'image/jpeg' });
-    uploadFormData.append('document', newFile);
-    tgFileName = newFileName;
-  } else {
-    const file = new File([fileBlob], tgFileName, { type: mimeType });
-    uploadFormData.append('document', file);
-  }
-
-  const caption = buildTelegramCaption(metadata);
-  if (caption) {
-    uploadFormData.append('caption', caption);
-    uploadFormData.append('parse_mode', 'HTML');
-  }
-
-  const telegramResponse = await fetch(`https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument`, {
+  const effectiveName = mimeType.startsWith('image/gif') ? tgFileName.replace(/\.gif$/i, '.jpeg') : tgFileName;
+  const res = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
     method: 'POST',
-    body: uploadFormData
+    body: buildForm(true)
   });
 
-  if (!telegramResponse.ok) {
-    const errorData = await telegramResponse.json().catch(() => ({}));
-    if (caption) {
-      // Retry without caption if Telegram rejected the caption
-      const retryFormData = new FormData();
-      retryFormData.append('chat_id', TG_CHAT_ID);
-      const retryFile = new File([fileBlob], tgFileName, { type: mimeType });
-      retryFormData.append('document', retryFile);
-      const retryRes = await fetch(`https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument`, {
-        method: 'POST',
-        body: retryFormData
-      });
-      if (retryRes.ok) {
-        return parseTelegramResponse(await retryRes.json(), tgFileName);
-      }
-    }
-    throw new Error(errorData.description || 'Upload to Telegram storage failed');
+  if (res.ok) {
+    return parseTelegramResponse(await res.json(), effectiveName);
   }
 
-  const responseData = await telegramResponse.json();
-  return parseTelegramResponse(responseData, tgFileName);
+  const errorData = await res.json().catch(() => ({}));
+  if (caption) {
+    const retryRes = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+      method: 'POST',
+      body: buildForm(false)
+    });
+    if (retryRes.ok) {
+      return parseTelegramResponse(await retryRes.json(), effectiveName);
+    }
+  }
+  throw new Error(errorData.description || `Upload failed (${res.status})`);
 }
 
-async function insertMediaRecord(DATABASE, imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken, storageType = 'telegram') {
+async function uploadToTelegram(fileBlob, filename, mimeType, TG_BOT_TOKEN_OR_ENV, TG_CHAT_ID, metadata = null, envArg = null) {
+  const env = (TG_BOT_TOKEN_OR_ENV && typeof TG_BOT_TOKEN_OR_ENV === 'object')
+    ? TG_BOT_TOKEN_OR_ENV
+    : (envArg || { TG_BOT_TOKEN: TG_BOT_TOKEN_OR_ENV, TG_CHAT_ID });
+  const DATABASE = env.DATABASE;
+
+  const cluster = await getClusterConfig(env, DATABASE);
+  const bots = cluster.bots.length > 0
+    ? cluster.bots
+    : (TG_BOT_TOKEN_OR_ENV && typeof TG_BOT_TOKEN_OR_ENV === 'string'
+        ? [{ botId: await botIdFromToken(TG_BOT_TOKEN_OR_ENV), token: TG_BOT_TOKEN_OR_ENV }]
+        : []);
+
+  if (bots.length === 0) throw new Error('No Telegram bot tokens configured');
+
+  const mainChatId = cluster.mainChatId || TG_CHAT_ID || '';
+  const backupChatId = cluster.backupChatId || '';
+  const targetChats = [mainChatId, backupChatId].filter((c, i, arr) => c && arr.indexOf(c) === i);
+  if (targetChats.length === 0) throw new Error('No Telegram chat_id configured');
+
+  const tgFileName = filename || 'file.bin';
+  const caption = buildTelegramCaption(metadata);
+
+  // Randomize start index to distribute load evenly across all bot workers
+  const startIdx = Math.floor(Math.random() * bots.length);
+  const orderedBots = bots.map((_, i) => bots[(startIdx + i) % bots.length]);
+
+  let primaryResult = null;
+  let usedBot = null;
+  let primaryChatId = '';
+  let lastErr = null;
+
+  // Try Main Channel first across all bots, then fall back to Backup Channel if Main is down/deleted
+  for (const chatId of targetChats) {
+    for (const bot of orderedBots) {
+      try {
+        primaryResult = await sendDocumentSingle(fileBlob, tgFileName, mimeType, bot.token, chatId, caption);
+        usedBot = bot;
+        primaryChatId = chatId;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (primaryResult) break;
+  }
+
+  if (!primaryResult || !usedBot) {
+    throw lastErr || new Error('Upload to Telegram storage failed across all bots and channels');
+  }
+
+  // Replicate to backup channel (if configured and distinct from primaryChatId)
+  let backupMessageId = 0;
+  let effectiveBackupChatId = '';
+  if (backupChatId && backupChatId !== primaryChatId) {
+    effectiveBackupChatId = backupChatId;
+    try {
+      const copyRes = await fetch(`https://api.telegram.org/bot${usedBot.token}/copyMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: backupChatId,
+          from_chat_id: primaryChatId,
+          message_id: primaryResult.messageId
+        })
+      });
+      if (copyRes.ok) {
+        const copyJson = await copyRes.json();
+        if (copyJson.ok && copyJson.result?.message_id) {
+          backupMessageId = Number(copyJson.result.message_id);
+        }
+      }
+    } catch {}
+
+    // If copyMessage failed, fall back to direct sendDocument on backup channel
+    if (!backupMessageId) {
+      for (const bot of orderedBots) {
+        try {
+          const rep = await sendDocumentSingle(fileBlob, tgFileName, mimeType, bot.token, backupChatId, caption);
+          backupMessageId = rep.messageId || 0;
+          break;
+        } catch {}
+      }
+    }
+  }
+
+  return {
+    fileId: primaryResult.fileId,
+    resolvedName: primaryResult.resolvedName,
+    botId: usedBot.botId,
+    tgChatId: primaryChatId,
+    tgMessageId: primaryResult.messageId || 0,
+    backupChatId: effectiveBackupChatId,
+    backupMessageId
+  };
+}
+
+async function insertMediaRecord(DATABASE, imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken, storageType = 'telegram', apiKey = '', tgMeta = {}) {
+  const botId = tgMeta?.botId || '';
+  const tgChatId = tgMeta?.tgChatId || '';
+  const tgMessageId = Number(tgMeta?.tgMessageId || 0);
+  const backupChatId = tgMeta?.backupChatId || '';
+  const backupMessageId = Number(tgMeta?.backupMessageId || 0);
   try {
     await DATABASE.prepare(`
-      INSERT INTO media (url, fileId, filename, file_size, mime_type, created_at, delete_token, storage_type)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(url) DO UPDATE SET fileId = excluded.fileId, filename = excluded.filename, storage_type = excluded.storage_type
-    `).bind(imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken, storageType).run();
+      INSERT INTO media (url, fileId, filename, file_size, mime_type, created_at, delete_token, storage_type, api_key, bot_id, tg_chat_id, tg_message_id, backup_chat_id, backup_message_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(url) DO UPDATE SET
+        fileId = excluded.fileId,
+        filename = excluded.filename,
+        storage_type = excluded.storage_type,
+        api_key = COALESCE(NULLIF(excluded.api_key, ''), media.api_key),
+        bot_id = COALESCE(NULLIF(excluded.bot_id, ''), media.bot_id),
+        tg_chat_id = COALESCE(NULLIF(excluded.tg_chat_id, ''), media.tg_chat_id),
+        tg_message_id = CASE WHEN excluded.tg_message_id > 0 THEN excluded.tg_message_id ELSE media.tg_message_id END,
+        backup_chat_id = COALESCE(NULLIF(excluded.backup_chat_id, ''), media.backup_chat_id),
+        backup_message_id = CASE WHEN excluded.backup_message_id > 0 THEN excluded.backup_message_id ELSE media.backup_message_id END
+    `).bind(imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken, storageType, apiKey || '', botId, tgChatId, tgMessageId, backupChatId, backupMessageId).run();
   } catch (err) {
     try {
       await DATABASE.prepare(`
-        INSERT INTO media (url, fileId, filename, file_size, mime_type, created_at, delete_token)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(url) DO UPDATE SET fileId = excluded.fileId, filename = excluded.filename
-      `).bind(imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken).run();
+        INSERT INTO media (url, fileId, filename, file_size, mime_type, created_at, delete_token, storage_type, api_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(url) DO UPDATE SET fileId = excluded.fileId, filename = excluded.filename, storage_type = excluded.storage_type, api_key = COALESCE(NULLIF(excluded.api_key, ''), media.api_key)
+      `).bind(imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken, storageType, apiKey || '').run();
     } catch {
-      await DATABASE.prepare(`
-        INSERT INTO media (url, fileId, filename)
-        VALUES (?, ?, ?)
-        ON CONFLICT(url) DO UPDATE SET fileId = excluded.fileId, filename = excluded.filename
-      `).bind(imageURL, fileId, originalFileName).run();
+      try {
+        await DATABASE.prepare(`
+          INSERT INTO media (url, fileId, filename, file_size, mime_type, created_at, delete_token, storage_type)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(url) DO UPDATE SET fileId = excluded.fileId, filename = excluded.filename, storage_type = excluded.storage_type
+        `).bind(imageURL, fileId, originalFileName, fileSize, mimeType, timestamp, deleteToken, storageType).run();
+      } catch {
+        await DATABASE.prepare(`
+          INSERT INTO media (url, fileId, filename)
+          VALUES (?, ?, ?)
+          ON CONFLICT(url) DO UPDATE SET fileId = excluded.fileId, filename = excluded.filename
+        `).bind(imageURL, fileId, originalFileName).run();
+      }
     }
   }
 }
@@ -588,7 +839,7 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
         return new Response(JSON.stringify({
           success: false,
           error: activeAuthCheck.error || 'Unauthorized. Provide a valid developer API token via X-API-Key header or key parameter.'
-        }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+        }), { status: activeAuthCheck.statusCode || 401, headers: { 'Content-Type': 'application/json' } });
       }
 
       if (!file) {
@@ -626,7 +877,7 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
         return new Response(JSON.stringify({
           success: false,
           error: activeAuthCheck.error || 'Unauthorized. Provide a valid developer API token via X-API-Key header or key parameter.'
-        }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+        }), { status: activeAuthCheck.statusCode || 401, headers: { 'Content-Type': 'application/json' } });
       }
 
       const input = json.file || json.image || json.url;
@@ -651,7 +902,7 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
         return new Response(JSON.stringify({
           success: false,
           error: activeAuthCheck.error || 'Unauthorized. Provide a valid developer API token via X-API-Key header or key parameter.'
-        }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+        }), { status: activeAuthCheck.statusCode || 401, headers: { 'Content-Type': 'application/json' } });
       }
       fileBuffer = await request.arrayBuffer();
       fileName = request.headers.get('x-filename') || 'upload.bin';
@@ -659,13 +910,13 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
     }
 
     const isPremium = activeAuthCheck && activeAuthCheck.is_premium === 1;
-    const allowedLimitMB = isPremium ? (activeAuthCheck.max_size_mb || 500) : 20;
+    const allowedLimitMB = isPremium ? Math.min(100, activeAuthCheck.max_size_mb || 100) : 20;
     const allowedLimitBytes = allowedLimitMB * 1024 * 1024;
 
     if (fileBuffer.byteLength > allowedLimitBytes) {
       const err = isPremium
-        ? `File size (${formatBytes(fileBuffer.byteLength)}) exceeds your Premium plan limit of ${allowedLimitMB}MB.`
-        : `File size (${formatBytes(fileBuffer.byteLength)}) exceeds free 20MB limit. Upgrade to a Premium API token for large file uploads up to 500MB (contact dhyeyhosts@gmail.com or view /pricing).`;
+        ? `File size (${formatBytes(fileBuffer.byteLength)}) exceeds single-request Premium limit of ${allowedLimitMB}MB. ${activeAuthCheck.r2_multipart ? 'Use R2 Multipart Upload (/api/upload/init -> /part -> /complete) for files up to ' + (activeAuthCheck.multipart_max_mb || 500) + 'MB.' : 'Enable R2 Multipart Upload on your API token for files >100MB.'}`
+        : `File size (${formatBytes(fileBuffer.byteLength)}) exceeds free 20MB limit. Upgrade to a Premium API token for uploads up to 100MB (or 500MB with R2 Multipart).`;
       return new Response(JSON.stringify({ success: false, error: err }), {
         status: 413,
         headers: { 'Content-Type': 'application/json' }
@@ -689,7 +940,7 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
       mimeType: mimeType,
       source: 'Developer API (POST /api/upload)',
       authName: activeAuthCheck ? activeAuthCheck.name : 'Developer Token',
-      tier: isPremium ? 'Premium Tier (500MB)' : 'Free Tier (20MB)',
+      tier: isPremium ? `Premium Tier (${allowedLimitMB}MB)` : 'Free Tier (20MB)',
       url: imageURL,
       slug: slug,
       deleteToken: deleteToken,
@@ -699,6 +950,7 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
     let fileId;
     let resolvedName = fileName;
     let storageType = 'telegram';
+    let tgMeta = {};
 
     // Storage Routing:
     // Files <= 20MB are ALWAYS stored on Telegram Cloud Storage (Free tier & Premium keys alike).
@@ -734,12 +986,12 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
       resolvedName = fileName;
     } else {
       // <= 20MB: Store on Telegram Cloud Storage ONLY (Even for Premium API keys)
-      const { fileId: tgFileId, resolvedName: tgResolvedName } = await uploadToTelegram(fileBuffer, fileName, mimeType, TG_BOT_TOKEN, TG_CHAT_ID, metadata);
-      fileId = tgFileId;
-      resolvedName = tgResolvedName || fileName;
+      tgMeta = await uploadToTelegram(fileBuffer, fileName, mimeType, env, TG_CHAT_ID, metadata);
+      fileId = tgMeta.fileId;
+      resolvedName = tgMeta.resolvedName || fileName;
     }
 
-    await insertMediaRecord(env.DATABASE, imageURL, fileId, resolvedName, fileBuffer.byteLength, mimeType, timestamp, deleteToken, storageType);
+    await insertMediaRecord(env.DATABASE, imageURL, fileId, resolvedName, fileBuffer.byteLength, mimeType, timestamp, deleteToken, storageType, activeAuthCheck?.key || '', tgMeta);
 
     // Direct developer response
     return new Response(JSON.stringify({
@@ -772,6 +1024,271 @@ async function handleDeveloperApiUpload(request, env, domain, TG_BOT_TOKEN, TG_C
   }
 }
 
+// ==========================================
+// R2 MULTIPART UPLOAD API (/api/upload/init, /part, /complete, /abort)
+// Allows >100MB uploads (up to 500MB+) using <=95MB chunks when enabled per API token
+// ==========================================
+function multipartJsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*'
+    }
+  });
+}
+
+async function handleR2MultipartInit(request, env, domain) {
+  try {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const bodyKey = body?.key || body?.api_key || body?.token || null;
+    const authCheck = await validateApiKey(request, env, bodyKey, false);
+    if (!authCheck.valid) {
+      return multipartJsonResponse({ success: false, error: authCheck.error || 'Unauthorized' }, authCheck.statusCode || 401);
+    }
+    if (!authCheck.is_premium || authCheck.r2_multipart !== 1) {
+      return multipartJsonResponse({
+        success: false,
+        error: 'R2 Multipart Upload is disabled for this API token. Enable Premium Tier and R2 Multipart Upload in the Admin panel.'
+      }, 403);
+    }
+    if (!env.R2_BUCKET) {
+      return multipartJsonResponse({ success: false, error: 'Cloudflare R2 storage bucket is not configured.' }, 503);
+    }
+
+    const fileName = String(body?.filename || body?.name || 'upload.bin').trim() || 'upload.bin';
+    const mimeType = String(body?.mime_type || body?.content_type || detectMimeType(fileName));
+    const fileSize = Number(body?.size || 0);
+    const multipartMaxMb = Number(authCheck.multipart_max_mb || 500);
+    if (fileSize > multipartMaxMb * 1024 * 1024) {
+      return multipartJsonResponse({
+        success: false,
+        error: `File size (${formatBytes(fileSize)}) exceeds the ${multipartMaxMb}MB R2 Multipart limit.`
+      }, 413);
+    }
+
+    const reqDomain = domain || new URL(request.url).hostname;
+    const ext = (fileName.includes('.') ? fileName.split('.').pop() : 'bin').toLowerCase() || 'bin';
+    const slug = generateSlug();
+    const timestamp = Date.now();
+    const deleteToken = crypto.randomUUID();
+    const imageURL = `https://${reqDomain}/${slug}.${ext}`;
+    const cleanFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const r2Key = `r2_${timestamp}_${slug}_${cleanFileName}`;
+
+    const multipartUpload = await env.R2_BUCKET.createMultipartUpload(r2Key, {
+      httpMetadata: { contentType: mimeType },
+      customMetadata: {
+        originalName: fileName,
+        uploadedAt: new Date(timestamp).toISOString(),
+        source: 'Developer API (R2 Multipart)',
+        url: imageURL,
+        deleteToken: deleteToken
+      }
+    });
+
+    return multipartJsonResponse({
+      success: true,
+      upload_id: multipartUpload.uploadId,
+      r2_key: r2Key,
+      slug,
+      url: imageURL,
+      filename: fileName,
+      mime_type: mimeType,
+      delete_token: deleteToken,
+      max_part_size_mb: 95,
+      max_total_size_mb: multipartMaxMb
+    }, 200);
+  } catch (error) {
+    return multipartJsonResponse({ success: false, error: error.message || 'Multipart init failed' }, 500);
+  }
+}
+
+async function handleR2MultipartPart(request, env) {
+  try {
+    const authCheck = await validateApiKey(request, env, null, false);
+    if (!authCheck.valid) {
+      return multipartJsonResponse({ success: false, error: authCheck.error || 'Unauthorized' }, authCheck.statusCode || 401);
+    }
+    if (!authCheck.is_premium || authCheck.r2_multipart !== 1) {
+      return multipartJsonResponse({
+        success: false,
+        error: 'R2 Multipart Upload is disabled for this API token.'
+      }, 403);
+    }
+    if (!env.R2_BUCKET) {
+      return multipartJsonResponse({ success: false, error: 'Cloudflare R2 storage bucket is not configured.' }, 503);
+    }
+
+    const urlObj = new URL(request.url);
+    const uploadId = urlObj.searchParams.get('upload_id') || urlObj.searchParams.get('uploadId') || request.headers.get('X-Upload-Id');
+    const r2Key = urlObj.searchParams.get('r2_key') || urlObj.searchParams.get('r2Key') || request.headers.get('X-R2-Key');
+    const partRaw = urlObj.searchParams.get('part_number') || urlObj.searchParams.get('partNumber') || request.headers.get('X-Part-Number');
+    const partNumber = parseInt(partRaw || '0', 10);
+
+    if (!uploadId || !r2Key || !r2Key.startsWith('r2_') || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      return multipartJsonResponse({
+        success: false,
+        error: 'Missing or invalid upload_id, r2_key, or part_number (1..10000).'
+      }, 400);
+    }
+
+    const contentType = request.headers.get('content-type') || '';
+    let partData;
+    if (contentType.includes('multipart/form-data')) {
+      const form = await request.formData();
+      const partFile = form.get('file') || form.get('chunk') || form.get('part');
+      if (!partFile || typeof partFile === 'string') {
+        return multipartJsonResponse({ success: false, error: 'Missing file chunk in form-data' }, 400);
+      }
+      partData = await partFile.arrayBuffer();
+    } else {
+      const clHeader = request.headers.get('content-length');
+      const contentLength = clHeader ? parseInt(clHeader, 10) : 0;
+      if (request.body && contentLength > 0 && typeof FixedLengthStream === 'function') {
+        const { readable, writable } = new FixedLengthStream(contentLength);
+        request.body.pipeTo(writable).catch(() => {});
+        partData = readable;
+      } else {
+        partData = await request.arrayBuffer();
+      }
+    }
+
+    const multipartUpload = env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId);
+    const uploadedPart = await multipartUpload.uploadPart(partNumber, partData);
+
+    return multipartJsonResponse({
+      success: true,
+      part_number: uploadedPart.partNumber,
+      etag: uploadedPart.etag
+    }, 200);
+  } catch (error) {
+    return multipartJsonResponse({ success: false, error: error.message || 'Multipart part upload failed' }, 500);
+  }
+}
+
+async function handleR2MultipartComplete(request, env, domain) {
+  try {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const bodyKey = body?.key || body?.api_key || body?.token || null;
+    const authCheck = await validateApiKey(request, env, bodyKey, true);
+    if (!authCheck.valid) {
+      return multipartJsonResponse({ success: false, error: authCheck.error || 'Unauthorized' }, authCheck.statusCode || 401);
+    }
+    if (!authCheck.is_premium || authCheck.r2_multipart !== 1) {
+      return multipartJsonResponse({
+        success: false,
+        error: 'R2 Multipart Upload is disabled for this API token.'
+      }, 403);
+    }
+    if (!env.R2_BUCKET) {
+      return multipartJsonResponse({ success: false, error: 'Cloudflare R2 storage bucket is not configured.' }, 503);
+    }
+
+    const uploadId = body?.upload_id || body?.uploadId;
+    const r2Key = body?.r2_key || body?.r2Key;
+    const rawParts = Array.isArray(body?.parts) ? body.parts : [];
+    if (!uploadId || !r2Key || !String(r2Key).startsWith('r2_') || rawParts.length === 0) {
+      return multipartJsonResponse({
+        success: false,
+        error: 'Missing upload_id, r2_key, or parts array.'
+      }, 400);
+    }
+
+    const normalizedParts = rawParts
+      .map(p => ({
+        partNumber: parseInt(p.partNumber ?? p.part_number ?? 0, 10),
+        etag: String(p.etag || '')
+      }))
+      .filter(p => Number.isInteger(p.partNumber) && p.partNumber >= 1 && p.etag)
+      .sort((a, b) => a.partNumber - b.partNumber);
+
+    if (normalizedParts.length === 0) {
+      return multipartJsonResponse({ success: false, error: 'No valid parts with part_number and etag provided.' }, 400);
+    }
+
+    const multipartUpload = env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId);
+    const completedObject = await multipartUpload.complete(normalizedParts);
+
+    const fileName = String(body?.filename || body?.name || 'upload.bin').trim() || 'upload.bin';
+    const mimeType = String(body?.mime_type || body?.content_type || completedObject?.httpMetadata?.contentType || detectMimeType(fileName));
+    const fileSize = Number(completedObject?.size || body?.size || 0);
+    const multipartMaxMb = Number(authCheck.multipart_max_mb || 500);
+    if (fileSize > multipartMaxMb * 1024 * 1024) {
+      await env.R2_BUCKET.delete(r2Key).catch(() => {});
+      return multipartJsonResponse({
+        success: false,
+        error: `Completed file size (${formatBytes(fileSize)}) exceeds the ${multipartMaxMb}MB limit.`
+      }, 413);
+    }
+
+    const reqDomain = domain || new URL(request.url).hostname;
+    const ext = (fileName.includes('.') ? fileName.split('.').pop() : 'bin').toLowerCase() || 'bin';
+    const slug = body?.slug ? String(body.slug).replace(/[^a-zA-Z0-9_-]/g, '') : generateSlug();
+    const imageURL = (body?.url && String(body.url).startsWith(`https://${reqDomain}/`))
+      ? String(body.url)
+      : `https://${reqDomain}/${slug}.${ext}`;
+    const deleteToken = body?.delete_token || crypto.randomUUID();
+    const timestamp = Date.now();
+
+    await insertMediaRecord(env.DATABASE, imageURL, r2Key, fileName, fileSize, mimeType, timestamp, deleteToken, 'r2', authCheck.key || '', {});
+
+    return multipartJsonResponse({
+      success: true,
+      url: imageURL,
+      data: imageURL,
+      filename: fileName,
+      size: fileSize,
+      size_formatted: formatBytes(fileSize),
+      mime_type: mimeType,
+      storage: 'r2',
+      r2_multipart: true,
+      tier: 'premium',
+      delete_token: deleteToken,
+      uploaded_at: new Date(timestamp).toISOString()
+    }, 200);
+  } catch (error) {
+    return multipartJsonResponse({ success: false, error: error.message || 'Multipart complete failed' }, 500);
+  }
+}
+
+async function handleR2MultipartAbort(request, env) {
+  try {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const urlObj = new URL(request.url);
+    const bodyKey = body?.key || body?.api_key || body?.token || null;
+    const authCheck = await validateApiKey(request, env, bodyKey, false);
+    if (!authCheck.valid) {
+      return multipartJsonResponse({ success: false, error: authCheck.error || 'Unauthorized' }, authCheck.statusCode || 401);
+    }
+    if (!env.R2_BUCKET) {
+      return multipartJsonResponse({ success: false, error: 'Cloudflare R2 storage bucket is not configured.' }, 503);
+    }
+
+    const uploadId = body?.upload_id || body?.uploadId || urlObj.searchParams.get('upload_id');
+    const r2Key = body?.r2_key || body?.r2Key || urlObj.searchParams.get('r2_key');
+    if (!uploadId || !r2Key || !String(r2Key).startsWith('r2_')) {
+      return multipartJsonResponse({ success: false, error: 'Missing or invalid upload_id or r2_key.' }, 400);
+    }
+
+    const multipartUpload = env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId);
+    await multipartUpload.abort();
+
+    return multipartJsonResponse({ success: true, aborted: true, upload_id: uploadId, r2_key: r2Key }, 200);
+  } catch (error) {
+    return multipartJsonResponse({ success: false, error: error.message || 'Multipart abort failed' }, 500);
+  }
+}
+
 // Optional ImgBB v1 Drop-in API (POST /api/1/upload)
 async function handleImgBBApiUpload(request, env, domain, TG_BOT_TOKEN, TG_CHAT_ID, maxSize) {
   try {
@@ -791,12 +1308,14 @@ async function handleImgBBApiUpload(request, env, domain, TG_BOT_TOKEN, TG_CHAT_
 
       const authCheck = await validateApiKey(request, env, bodyKey);
       if (!authCheck.valid) {
+        const failStatus = authCheck.statusCode || 401;
         return new Response(JSON.stringify({
-          status_code: 401,
-          error: { message: authCheck.error || 'Invalid or missing API key', code: 401 },
-          status_txt: 'Unauthorized'
-        }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+          status_code: failStatus,
+          error: { message: authCheck.error || 'Invalid or missing API key', code: failStatus },
+          status_txt: failStatus === 403 ? 'Forbidden' : 'Unauthorized'
+        }), { status: failStatus, headers: { 'Content-Type': 'application/json' } });
       }
+      var imgbbKeyUsed = authCheck.key || '';
 
       if (!input) {
         return new Response(JSON.stringify({
@@ -862,11 +1381,12 @@ async function handleImgBBApiUpload(request, env, domain, TG_BOT_TOKEN, TG_CHAT_
       timestamp: timestamp
     };
 
-    const { fileId, resolvedName } = await uploadToTelegram(fileBuffer, fileName, mimeType, TG_BOT_TOKEN, TG_CHAT_ID, metadata);
+    const tgMeta = await uploadToTelegram(fileBuffer, fileName, mimeType, env, TG_CHAT_ID, metadata);
+    const { fileId, resolvedName } = tgMeta;
     const finalResolvedName = resolvedName || customName || fileName;
     const nameWithoutExt = finalResolvedName.replace(/\.[^/.]+$/, '');
 
-    await insertMediaRecord(env.DATABASE, imageURL, fileId, finalResolvedName, fileBuffer.byteLength, mimeType, timestamp, deleteToken);
+    await insertMediaRecord(env.DATABASE, imageURL, fileId, finalResolvedName, fileBuffer.byteLength, mimeType, timestamp, deleteToken, 'telegram', typeof imgbbKeyUsed !== 'undefined' ? imgbbKeyUsed : '', tgMeta);
 
     return new Response(JSON.stringify({
       data: {
@@ -992,51 +1512,108 @@ async function handleApiInfoRequest(request, DATABASE, domain) {
   }
 }
 
-// Delete Media API (POST /api/delete)
-async function handleApiDeleteRequest(request, DATABASE, USERNAME, PASSWORD) {
+// Delete Media API (POST / DELETE / GET /api/delete)
+async function handleApiDeleteRequest(request, env, DATABASE, USERNAME, PASSWORD) {
   try {
     const urlObj = new URL(request.url);
     let token = urlObj.searchParams.get('token');
     let targetUrl = urlObj.searchParams.get('url');
+    let targetUrls = null;
+    let bodyKey = null;
 
-    if (request.method === 'POST') {
-      try {
-        const body = await request.json();
-        token = body.token || token;
-        targetUrl = body.url || targetUrl;
-      } catch {}
+    if (request.method === 'POST' || request.method === 'DELETE') {
+      const contentType = request.headers.get('Content-Type') || '';
+      if (contentType.includes('application/json')) {
+        try {
+          const body = await request.json();
+          token = body.token || token;
+          targetUrl = body.url || targetUrl;
+          if (Array.isArray(body.urls)) targetUrls = body.urls;
+          bodyKey = body.key || body.api_key || null;
+        } catch {}
+      } else if (contentType.includes('multipart/form-data') || contentType.includes('application/x-www-form-urlencoded')) {
+        try {
+          const form = await request.formData();
+          token = form.get('token') || token;
+          targetUrl = form.get('url') || targetUrl;
+          bodyKey = form.get('key') || form.get('api_key') || null;
+        } catch {}
+      }
     }
 
-    if (!targetUrl) {
-      return new Response(JSON.stringify({ success: false, error: 'Missing target url parameter' }), {
+    const urlsToDelete = (targetUrls && targetUrls.length > 0)
+      ? targetUrls.map(u => String(u).trim()).filter(Boolean)
+      : (targetUrl ? [String(targetUrl).trim()] : []);
+
+    if (urlsToDelete.length === 0) {
+      return new Response(JSON.stringify({ success: false, error: 'Missing url (or urls) parameter' }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' }
       });
     }
 
     const isAdmin = authenticate(request, USERNAME, PASSWORD);
-    let authorized = isAdmin;
-    if (!authorized && token) {
-      const record = await DATABASE.prepare('SELECT delete_token FROM media WHERE url = ?').bind(targetUrl).first();
-      if (record && record.delete_token && record.delete_token === token) {
+    const keyCheck = !isAdmin ? await validateApiKey(request, env, bodyKey, false) : { valid: true, name: 'Admin' };
+
+    const deleted = [];
+    const failed = [];
+    const cache = caches.default;
+
+    for (const u of urlsToDelete) {
+      let record = null;
+      try {
+        record = await DATABASE.prepare('SELECT delete_token, fileId, storage_type, api_key FROM media WHERE url = ?').bind(u).first();
+      } catch {
+        try {
+          record = await DATABASE.prepare('SELECT delete_token, fileId, storage_type FROM media WHERE url = ?').bind(u).first();
+        } catch {
+          record = await DATABASE.prepare('SELECT delete_token, fileId FROM media WHERE url = ?').bind(u).first();
+        }
+      }
+
+      if (!record) {
+        failed.push({ url: u, error: 'File not found' });
+        continue;
+      }
+
+      let authorized = isAdmin;
+      if (!authorized && token && record.delete_token && record.delete_token === token) {
         authorized = true;
       }
+      if (!authorized && keyCheck.valid) {
+        if (!keyCheck.key || keyCheck.name === 'Environment Key' || !record.api_key || record.api_key === keyCheck.key) {
+          authorized = true;
+        }
+      }
+
+      if (!authorized) {
+        failed.push({ url: u, error: 'Unauthorized to delete this file' });
+        continue;
+      }
+
+      if (env?.R2_BUCKET && (record.storage_type === 'r2' || (record.fileId && record.fileId.startsWith('r2_')))) {
+        await env.R2_BUCKET.delete(record.fileId).catch(() => {});
+      }
+
+      await DATABASE.prepare('DELETE FROM media WHERE url = ?').bind(u).run();
+      await cache.delete(new Request(u)).catch(() => {});
+      deleted.push(u);
     }
 
-    if (!authorized) {
-      return new Response(JSON.stringify({ success: false, error: 'Unauthorized to delete this file' }), {
-        status: 401,
+    if (deleted.length === 0 && failed.length > 0) {
+      const status = failed[0].error.startsWith('Unauthorized') ? 401 : 404;
+      return new Response(JSON.stringify({ success: false, error: failed[0].error, failed }), {
+        status,
         headers: { 'Content-Type': 'application/json' }
       });
     }
 
-    await DATABASE.prepare('DELETE FROM media WHERE url = ?').bind(targetUrl).run();
-
-    const cache = caches.default;
-    const cacheKey = new Request(targetUrl);
-    await cache.delete(cacheKey);
-
-    return new Response(JSON.stringify({ success: true, message: 'File deleted successfully' }), {
+    return new Response(JSON.stringify({
+      success: true,
+      message: `${deleted.length} file(s) deleted successfully`,
+      deleted,
+      ...(failed.length > 0 ? { failed } : {})
+    }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' }
     });
@@ -1072,7 +1649,7 @@ async function handleApiRegisterRequest(request, env, domain, USERNAME, PASSWORD
     const finalName = originalFileName || `telegram_upload.${ext}`;
     const detectedMime = mediaType || detectMimeType(finalName);
 
-    await insertMediaRecord(DATABASE, imageURL, fileId, finalName, fileSize || 0, detectedMime, timestamp, deleteToken);
+    await insertMediaRecord(DATABASE, imageURL, fileId, finalName, fileSize || 0, detectedMime, timestamp, deleteToken, 'telegram', keyCheck.key || '');
 
     const json = {
       data: imageURL,
@@ -1148,6 +1725,7 @@ async function handleUploadRequest(request, env, DATABASE, enableAuth, USERNAME,
     let fileId;
     let finalResolvedName = originalFileName;
     let storageType = 'telegram';
+    let tgMeta = {};
 
     // Hybrid Storage Architecture:
     // Files <= 20MB are ALWAYS stored on Telegram Cloud Storage (Free & unlimited)
@@ -1171,13 +1749,13 @@ async function handleUploadRequest(request, env, DATABASE, enableAuth, USERNAME,
       storageType = 'r2';
     } else {
       // <= 20MB: Telegram Cloud Storage (100% Free)
-      const tgRes = await uploadToTelegram(fileBuffer, originalFileName, mimeType, TG_BOT_TOKEN, TG_CHAT_ID, metadata);
-      fileId = tgRes.fileId;
-      finalResolvedName = tgRes.resolvedName || originalFileName;
+      tgMeta = await uploadToTelegram(fileBuffer, originalFileName, mimeType, env, TG_CHAT_ID, metadata);
+      fileId = tgMeta.fileId;
+      finalResolvedName = tgMeta.resolvedName || originalFileName;
       storageType = 'telegram';
     }
 
-    await insertMediaRecord(DATABASE, imageURL, fileId, finalResolvedName, file.size, mimeType, timestamp, deleteToken, storageType);
+    await insertMediaRecord(DATABASE, imageURL, fileId, finalResolvedName, file.size, mimeType, timestamp, deleteToken, storageType, '', tgMeta);
 
     const json = {
       success: true,
@@ -1286,6 +1864,7 @@ async function handleUrlUploadRequest(request, env, DATABASE, enableAuth, USERNA
     let fileId;
     let finalResolvedName = fileName;
     let storageType = 'telegram';
+    let tgMeta = {};
 
     if (fileBuffer.byteLength > 20 * 1024 * 1024) {
       if (!env.R2_BUCKET) {
@@ -1305,13 +1884,13 @@ async function handleUrlUploadRequest(request, env, DATABASE, enableAuth, USERNA
       fileId = r2Key;
       storageType = 'r2';
     } else {
-      const tgRes = await uploadToTelegram(fileBuffer, fileName, contentType, TG_BOT_TOKEN, TG_CHAT_ID, metadata);
-      fileId = tgRes.fileId;
-      finalResolvedName = tgRes.resolvedName || fileName;
+      tgMeta = await uploadToTelegram(fileBuffer, fileName, contentType, env, TG_CHAT_ID, metadata);
+      fileId = tgMeta.fileId;
+      finalResolvedName = tgMeta.resolvedName || fileName;
       storageType = 'telegram';
     }
 
-    await insertMediaRecord(DATABASE, imageURL, fileId, finalResolvedName, fileBuffer.byteLength, contentType, timestamp, deleteToken, storageType);
+    await insertMediaRecord(DATABASE, imageURL, fileId, finalResolvedName, fileBuffer.byteLength, contentType, timestamp, deleteToken, storageType, '', tgMeta);
 
     const json = {
       success: true,
@@ -1347,30 +1926,44 @@ async function handleImageRequest(request, env) {
 
   const rangeHeader = request.headers.get('Range');
 
-  if (!rangeHeader) {
-    const cachedResponse = await cache.match(cacheKey);
-    if (cachedResponse) return cachedResponse;
-  }
-
   let result = null;
   try {
-    result = await DATABASE.prepare('SELECT fileId, filename, storage_type FROM media WHERE url = ?').bind(cleanUrl).first();
+    result = await DATABASE.prepare('SELECT url, fileId, filename, storage_type, api_key, bot_id, tg_chat_id, tg_message_id, backup_chat_id, backup_message_id FROM media WHERE url = ?').bind(cleanUrl).first();
   } catch {
-    result = await DATABASE.prepare('SELECT fileId, filename FROM media WHERE url = ?').bind(cleanUrl).first();
+    try {
+      result = await DATABASE.prepare('SELECT url, fileId, filename, storage_type, api_key FROM media WHERE url = ?').bind(cleanUrl).first();
+    } catch {
+      try {
+        result = await DATABASE.prepare('SELECT fileId, filename, storage_type FROM media WHERE url = ?').bind(cleanUrl).first();
+      } catch {
+        result = await DATABASE.prepare('SELECT fileId, filename FROM media WHERE url = ?').bind(cleanUrl).first();
+      }
+    }
   }
 
   if (!result) {
     const slug = urlObj.pathname.split('/').pop().split('.')[0];
     try {
-      result = await DATABASE.prepare('SELECT fileId, filename, storage_type FROM media WHERE url LIKE ? OR url LIKE ?')
+      result = await DATABASE.prepare('SELECT url, fileId, filename, storage_type, api_key, bot_id, tg_chat_id, tg_message_id, backup_chat_id, backup_message_id FROM media WHERE url LIKE ? OR url LIKE ?')
         .bind(`%/${slug}`, `%/${slug}.%`).first();
     } catch {
-      result = await DATABASE.prepare('SELECT fileId, filename FROM media WHERE url LIKE ? OR url LIKE ?')
-        .bind(`%/${slug}`, `%/${slug}.%`).first();
+      try {
+        result = await DATABASE.prepare('SELECT url, fileId, filename, storage_type, api_key FROM media WHERE url LIKE ? OR url LIKE ?')
+          .bind(`%/${slug}`, `%/${slug}.%`).first();
+      } catch {
+        try {
+          result = await DATABASE.prepare('SELECT fileId, filename, storage_type FROM media WHERE url LIKE ? OR url LIKE ?')
+            .bind(`%/${slug}`, `%/${slug}.%`).first();
+        } catch {
+          result = await DATABASE.prepare('SELECT fileId, filename FROM media WHERE url LIKE ? OR url LIKE ?')
+            .bind(`%/${slug}`, `%/${slug}.%`).first();
+        }
+      }
     }
   }
 
   if (!result) {
+    await cache.delete(cacheKey).catch(() => {});
     return new Response('File Not Found', {
       status: 404,
       headers: {
@@ -1378,6 +1971,11 @@ async function handleImageRequest(request, env) {
         'Cache-Control': 'no-store, no-cache, must-revalidate'
       }
     });
+  }
+
+  if (!rangeHeader) {
+    const cachedResponse = await cache.match(cacheKey);
+    if (cachedResponse) return cachedResponse;
   }
 
   const fileId = result.fileId;
@@ -1409,24 +2007,104 @@ async function handleImageRequest(request, env) {
     });
   }
 
+  const cluster = await getClusterConfig(env, DATABASE);
+  const bots = cluster.bots.length > 0
+    ? cluster.bots
+    : (TG_BOT_TOKEN ? [{ botId: '', token: TG_BOT_TOKEN }] : []);
+
+  // Prioritize the bot that owns fileId (if known), keeping 100% compatibility for legacy files
+  const orderedBots = [...bots];
+  if (result.bot_id) {
+    orderedBots.sort((a, b) => (a.botId === result.bot_id ? -1 : b.botId === result.bot_id ? 1 : 0));
+  }
+
   let filePath = null;
-  let attempts = 0;
-  while (attempts < 3) {
-    const getFilePath = await fetch(`https://api.telegram.org/bot${TG_BOT_TOKEN}/getFile?file_id=${fileId}`);
-    if (!getFilePath.ok) return new Response('Failed to locate file on storage server', { status: 502 });
-    const fileData = await getFilePath.json();
-    if (fileData.ok && fileData.result.file_path) {
-      filePath = fileData.result.file_path;
-      break;
+  let activeToken = TG_BOT_TOKEN;
+
+  // Step 1: Try getFile with existing fileId (matches owning bot or legacy primary bot)
+  for (const bot of orderedBots) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const getFilePath = await fetch(`https://api.telegram.org/bot${bot.token}/getFile?file_id=${fileId}`);
+        if (!getFilePath.ok) break;
+        const fileData = await getFilePath.json();
+        if (fileData.ok && fileData.result?.file_path) {
+          filePath = fileData.result.file_path;
+          activeToken = bot.token;
+          break;
+        }
+      } catch {}
     }
-    attempts++;
+    if (filePath) break;
+  }
+
+  // Step 2: Failover if original bot or main channel was deleted — recover via healthy bot + message_id from Main or Backup channel
+  if (!filePath && (result.tg_message_id > 0 || result.backup_message_id > 0)) {
+    const sources = [];
+    if (result.tg_message_id > 0 && (result.tg_chat_id || cluster.mainChatId)) {
+      sources.push({ chatId: result.tg_chat_id || cluster.mainChatId, msgId: result.tg_message_id });
+    }
+    if (result.backup_message_id > 0 && (result.backup_chat_id || cluster.backupChatId)) {
+      sources.push({ chatId: result.backup_chat_id || cluster.backupChatId, msgId: result.backup_message_id });
+    }
+    const stagingTargets = [cluster.backupChatId, cluster.mainChatId].filter(Boolean);
+
+    for (const bot of orderedBots) {
+      for (const src of sources) {
+        for (const dstChat of stagingTargets) {
+          try {
+            const fwdRes = await fetch(`https://api.telegram.org/bot${bot.token}/forwardMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: dstChat,
+                from_chat_id: src.chatId,
+                message_id: src.msgId,
+                disable_notification: true
+              })
+            });
+            if (!fwdRes.ok) continue;
+            const fwdJson = await fwdRes.json();
+            if (!fwdJson.ok || !fwdJson.result) continue;
+
+            const parsed = parseTelegramResponse(fwdJson, filename);
+            const tmpMsgId = fwdJson.result.message_id;
+            // Clean up temporary forwarded message so backup channel stays tidy
+            if (tmpMsgId) {
+              fetch(`https://api.telegram.org/bot${bot.token}/deleteMessage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chat_id: dstChat, message_id: tmpMsgId })
+              }).catch(() => {});
+            }
+
+            const gf = await fetch(`https://api.telegram.org/bot${bot.token}/getFile?file_id=${parsed.fileId}`);
+            if (gf.ok) {
+              const gfJson = await gf.json();
+              if (gfJson.ok && gfJson.result?.file_path) {
+                filePath = gfJson.result.file_path;
+                activeToken = bot.token;
+                // Persist recovered fileId + botId for instant future lookups
+                if (DATABASE && result.url) {
+                  DATABASE.prepare('UPDATE media SET fileId = ?, bot_id = ? WHERE url = ?')
+                    .bind(parsed.fileId, bot.botId, result.url).run().catch(() => {});
+                }
+                break;
+              }
+            }
+          } catch {}
+        }
+        if (filePath) break;
+      }
+      if (filePath) break;
+    }
   }
 
   if (!filePath) {
     return new Response('File path resolution failed', { status: 404 });
   }
 
-  const getFileResponse = `https://api.telegram.org/file/bot${TG_BOT_TOKEN}/${filePath}`;
+  const getFileResponse = `https://api.telegram.org/file/bot${activeToken}/${filePath}`;
 
   const fetchHeaders = new Headers();
   if (rangeHeader) {
@@ -1457,7 +2135,16 @@ async function handleImageRequest(request, env) {
   }
 
   if (response.status === 200 && !rangeHeader) {
-    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    let browserCacheTtl = 300;
+    if (result.api_key && DATABASE) {
+      try {
+        const keyRow = await DATABASE.prepare('SELECT browser_cache_ttl FROM api_keys WHERE key = ?').bind(result.api_key).first();
+        if (keyRow && keyRow.browser_cache_ttl !== null && Number.isFinite(Number(keyRow.browser_cache_ttl))) {
+          browserCacheTtl = Math.max(0, parseInt(keyRow.browser_cache_ttl, 10));
+        }
+      } catch {}
+    }
+    headers.set('Cache-Control', `public, max-age=${browserCacheTtl}, s-maxage=31536000`);
     const responseToCache = new Response(response.body, { status: 200, headers });
     await cache.put(cacheKey, responseToCache.clone()).catch(() => {});
     return responseToCache;
@@ -1501,7 +2188,7 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
         </div>
         <span class="font-bold text-lg tracking-tight">CommonThread</span>
       </a>
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3 justify-end">
         <a href="/pricing" class="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium border border-zinc-800 transition flex items-center gap-1.5">
           <span class="iconify text-orange-400" data-icon="lucide:credit-card"></span>
           <span>Pricing</span>
@@ -1545,7 +2232,7 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
           <p class="text-base font-semibold text-white">Click to browse or drag & drop any file</p>
           <p class="text-xs text-zinc-400 mt-1">Supports any media up to 20MB</p>
         </div>
-        <button type="button" onclick="document.getElementById('file-input').click()" class="mt-2 px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition">
+        <button type="button" onclick="event.stopPropagation(); document.getElementById('file-input').click()" class="mt-2 px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition">
           Select File
         </button>
       </div>
@@ -1572,7 +2259,7 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
         </div>
         <div class="flex gap-2">
           <input type="text" id="res-url" readonly class="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs mono text-zinc-200 focus:outline-none" />
-          <button onclick="copyDirectUrl()" class="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition flex items-center gap-1">
+          <button type="button" onclick="copyDirectUrl()" class="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition flex items-center gap-1">
             <span class="iconify" data-icon="lucide:copy"></span>
             <span id="copy-btn-label">Copy</span>
           </button>
@@ -1590,7 +2277,7 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
           <span class="iconify text-orange-400" data-icon="lucide:terminal"></span>
           <span>Upload directly from your app or project</span>
         </h3>
-        <p class="text-xs text-zinc-400">Use our simple REST API <code class="text-zinc-300 mono bg-zinc-800 px-1.5 py-0.5 rounded">POST /api/upload</code> &bull; Free (20MB) or Premium (500MB)</p>
+        <p class="text-xs text-zinc-400">Use our simple REST API <code class="text-zinc-300 mono bg-zinc-800 px-1.5 py-0.5 rounded">POST /api/upload</code> &bull; Free (20MB) or Premium (100MB / 500MB Multipart)</p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
         <a href="/pricing" class="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-semibold text-xs transition">
@@ -1616,6 +2303,9 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
 
     ['dragenter', 'dragover'].forEach(e => dropzone.addEventListener(e, (ev) => { ev.preventDefault(); dropzone.classList.add('border-orange-500'); }));
     ['dragleave', 'drop'].forEach(e => dropzone.addEventListener(e, (ev) => { ev.preventDefault(); dropzone.classList.remove('border-orange-500'); }));
+    dropzone.addEventListener('click', (ev) => {
+      if (!ev.target.closest('button')) fileInput.click();
+    });
     dropzone.addEventListener('drop', (ev) => {
       if (ev.dataTransfer.files && ev.dataTransfer.files.length) uploadFile(ev.dataTransfer.files[0]);
     });
@@ -1643,7 +2333,7 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
       fd.append('file', file);
 
       try {
-        const res = await fetch('/api/upload', { method: 'POST', body: fd });
+        const res = await fetch('/upload', { method: 'POST', body: fd });
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
 
@@ -1695,13 +2385,20 @@ async function handleRootRequest(request, USERNAME, PASSWORD, enableAuth, domain
 // EMAIL REDIRECT (/request-api, /contact)
 // ==========================================
 function handleEmailRedirect(request) {
-  const url = request ? new URL(request.url) : { pathname: '' };
+  const url = request ? new URL(request.url) : { pathname: '', searchParams: new URLSearchParams() };
   const isContact = (url.pathname || '').includes('/contact');
+  const isFreePlan = (url.searchParams?.get('plan') || '').toLowerCase() === 'free';
   const email = 'dhyeyhosts@gmail.com';
-  const subject = encodeURIComponent(isContact ? 'CommonThread Media Hosting Inquiry / Enterprise' : 'Request for CommonThread Premium API Key');
+  const subject = encodeURIComponent(
+    isContact
+      ? 'CommonThread Media Hosting Inquiry'
+      : (isFreePlan ? 'Request for CommonThread Free API Key' : 'Request for CommonThread Premium API Key')
+  );
   const body = encodeURIComponent(isContact
-    ? 'Hi Dhyey,\n\nI have an inquiry regarding CommonThread media hosting / enterprise plans:\n\nProject / Company Name:\nEstimated Volume:\nSpecial Requirements:\n\nThanks!'
-    : 'Hi Dhyey,\n\nI would like to request a Premium Developer API key for my project.\n\nProject Name:\nExpected File Types:\nAverage File Size:\nEstimated Monthly Uploads:\n\nThanks!');
+    ? 'Hi Dhyey,\n\nI have an inquiry regarding CommonThread media hosting plans:\n\nProject / Company Name:\nEstimated Volume:\nSpecial Requirements:\n\nThanks!'
+    : (isFreePlan
+      ? 'Hi Dhyey,\n\nI would like to request a Free Developer API key (Community plan, up to 20MB) for my project.\n\nProject Name:\nExpected File Types:\n\nThanks!'
+      : 'Hi Dhyey,\n\nI would like to request a Premium Developer API key for my project.\n\nProject Name:\nExpected File Types:\nAverage File Size:\nEstimated Monthly Uploads:\n\nThanks!'));
   const mailtoUrl = `mailto:${email}?subject=${subject}&body=${body}`;
   const gmailUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${email}&su=${subject}&body=${body}`;
 
@@ -1778,7 +2475,7 @@ function serveDocumentationPage(domain) {
         </div>
         <span class="font-bold text-lg tracking-tight">CommonThread <span class="text-orange-400 text-sm font-normal">Developer API</span></span>
       </a>
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3 justify-end">
         <a href="/pricing" class="px-3.5 py-2 rounded-xl bg-orange-500/10 hover:bg-orange-500/20 text-orange-400 font-semibold text-xs border border-orange-500/30 transition flex items-center gap-1.5">
           <span class="iconify" data-icon="lucide:credit-card"></span>
           <span>Pricing & Plans</span>
@@ -1815,7 +2512,7 @@ function serveDocumentationPage(domain) {
           </div>
           <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight">Need to upload files larger than 20MB?</h2>
           <p class="text-xs sm:text-sm text-zinc-300 max-w-xl">
-            Upgrade to a <strong>Premium Developer API Token</strong> powered by <strong>Cloudflare R2</strong>. Upload large media, PDFs, datasets, videos, and archives up to <strong>500MB</strong> with ultra-fast speed and zero bandwidth fees.
+            Upgrade to a <strong>Premium Developer API Token</strong> powered by high-speed <strong>Cloud Storage</strong>. Upload large media, PDFs, datasets, videos, and archives up to <strong>100MB</strong> per single POST (or up to <strong>500MB</strong> when <strong>Multipart Upload</strong> is enabled) with ultra-fast speed and zero bandwidth fees.
           </p>
         </div>
         <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0 w-full sm:w-auto">
@@ -1833,7 +2530,7 @@ function serveDocumentationPage(domain) {
 
     <!-- Endpoint Card -->
     <div class="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-6 space-y-4">
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3 justify-end">
         <span class="px-2.5 py-1 rounded-lg bg-orange-500 text-black font-bold text-xs uppercase">POST</span>
         <span class="text-sm sm:text-base mono font-semibold text-white">https://${domain}/api/upload</span>
       </div>
@@ -1874,27 +2571,31 @@ function serveDocumentationPage(domain) {
 
     <!-- Code Examples (Tabbed) -->
     <div class="space-y-4">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-3">
         <h2 class="text-lg font-bold text-white flex items-center gap-2">
           <span class="iconify text-orange-400" data-icon="lucide:code"></span>
           <span>Integration Code Snippets</span>
         </h2>
-        <div class="flex gap-1.5 bg-zinc-900 p-1 rounded-xl border border-zinc-800 text-xs">
-          <button onclick="showCodeTab('curl')" id="tab-btn-curl" class="px-3 py-1.5 rounded-lg bg-orange-500 text-black font-semibold">cURL</button>
-          <button onclick="showCodeTab('python')" id="tab-btn-python" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">Python</button>
-          <button onclick="showCodeTab('js')" id="tab-btn-js" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">JavaScript</button>
-          <button onclick="showCodeTab('php')" id="tab-btn-php" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">PHP</button>
-          <button onclick="showCodeTab('go')" id="tab-btn-go" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">Go</button>
+        <div class="flex flex-wrap gap-1.5 bg-zinc-900 p-1 rounded-xl border border-zinc-800 text-xs">
+          <button type="button" onclick="showCodeTab('curl')" id="tab-btn-curl" class="px-3 py-1.5 rounded-lg bg-orange-500 text-black font-semibold">cURL</button>
+          <button type="button" onclick="showCodeTab('python')" id="tab-btn-python" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">Python</button>
+          <button type="button" onclick="showCodeTab('js')" id="tab-btn-js" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">JavaScript</button>
+          <button type="button" onclick="showCodeTab('php')" id="tab-btn-php" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">PHP</button>
+          <button type="button" onclick="showCodeTab('go')" id="tab-btn-go" class="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white">Go</button>
         </div>
       </div>
 
-      <div class="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 relative overflow-hidden">
-        <button onclick="copySnippet()" class="absolute top-4 right-4 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1.5">
-          <span class="iconify" data-icon="lucide:copy"></span>
-          <span>Copy</span>
-        </button>
-        <div class="pt-4">
-          <pre id="code-curl" class="snippet-block mono text-xs text-zinc-300 overflow-x-auto leading-relaxed">curl -X POST https://${domain}/api/upload \
+      <div class="bg-zinc-950 border border-zinc-800 rounded-2xl overflow-hidden">
+        <div class="flex items-center justify-between px-4 py-2.5 bg-zinc-900/60 border-b border-zinc-800">
+          <span id="snippet-lang-label" class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">cURL</span>
+          <button type="button" onclick="copySnippet()" class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1.5 transition">
+            <span class="iconify" data-icon="lucide:copy"></span>
+            <span>Copy</span>
+          </button>
+        </div>
+        <div class="p-5">
+          <pre id="code-curl" class="snippet-block mono text-xs text-zinc-300 overflow-x-auto leading-relaxed">curl -X POST https://${domain}/api/upload \\
+  -H "X-API-Key: YOUR_API_TOKEN" \\
   -F "file=@/path/to/any_file.pdf"</pre>
 
           <pre id="code-python" class="snippet-block hidden mono text-xs text-zinc-300 overflow-x-auto leading-relaxed">import requests
@@ -1973,6 +2674,63 @@ func main() {
       </div>
     </div>
 
+    <!-- Multipart Upload API (>100MB up to 500MB) -->
+    <div class="bg-zinc-900/40 border border-zinc-800 rounded-2xl p-6 space-y-4">
+      <div class="flex items-center justify-between flex-wrap gap-2">
+        <h3 class="text-sm font-bold text-white flex items-center gap-2">
+          <span class="iconify text-amber-400" data-icon="lucide:blocks"></span>
+          <span>Multipart Upload API (&gt;100MB up to 500MB)</span>
+        </h3>
+        <span class="text-xs mono px-2.5 py-1 rounded-lg bg-orange-500/10 text-orange-400 border border-orange-500/30">Requires Premium + Multipart Toggle</span>
+      </div>
+      <p class="text-xs text-zinc-400">Single HTTP requests are capped at 100MB. When <strong class="text-zinc-200">Multipart Upload</strong> is enabled on your Premium API token, upload large files in chunks (&le;95MB per part) using <code class="text-zinc-200">/api/upload/init</code>, <code class="text-zinc-200">/api/upload/part</code>, and <code class="text-zinc-200">/api/upload/complete</code> (or <code class="text-zinc-200">/api/upload/abort</code>).</p>
+      <pre class="bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-xs mono text-zinc-300 overflow-x-auto leading-relaxed"># 1. Init multipart upload
+curl -X POST https://${domain}/api/upload/init \\
+  -H "X-API-Key: YOUR_API_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"filename": "archive.zip", "size": 524288000, "mime_type": "application/zip"}'
+# -> returns { upload_id, r2_key, url, delete_token, ... }
+
+# 2. Upload parts (repeat for part_number=1,2,...; each chunk <= 95MB)
+curl -X PUT "https://${domain}/api/upload/part?upload_id=UPLOAD_ID&r2_key=R2_KEY&part_number=1" \\
+  -H "X-API-Key: YOUR_API_TOKEN" \\
+  --data-binary @chunk_1.bin
+# -> returns { part_number: 1, etag: "..." }
+
+# 3. Complete multipart upload
+curl -X POST https://${domain}/api/upload/complete \\
+  -H "X-API-Key: YOUR_API_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"upload_id": "UPLOAD_ID", "r2_key": "R2_KEY", "filename": "archive.zip", "url": "URL_FROM_INIT", "delete_token": "TOKEN_FROM_INIT", "parts": [{"part_number": 1, "etag": "..."}]}'</pre>
+    </div>
+
+    <!-- Delete File API -->
+    <div class="bg-zinc-900/40 border border-zinc-800 rounded-2xl p-6 space-y-4">
+      <div class="flex items-center justify-between flex-wrap gap-2">
+        <h3 class="text-sm font-bold text-white flex items-center gap-2">
+          <span class="iconify text-red-400" data-icon="lucide:trash-2"></span>
+          <span>Delete File API</span>
+        </h3>
+        <span class="text-xs mono px-2.5 py-1 rounded-lg bg-zinc-800 text-zinc-300">POST / DELETE https://${domain}/api/delete</span>
+      </div>
+      <p class="text-xs text-zinc-400">Delete files using the same <code class="text-zinc-200">X-API-Key</code> (or <code class="text-zinc-200">Authorization: Bearer</code>, <code class="text-zinc-200">?key=</code>, or <code class="text-zinc-200">delete_token</code>). Removes from Cloud storage and edge cache.</p>
+      <pre class="bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-xs mono text-zinc-300 overflow-x-auto leading-relaxed"># cURL (Single or batch delete with X-API-Key)
+curl -X POST https://${domain}/api/delete \\
+  -H "X-API-Key: YOUR_API_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"url": "https://${domain}/1794851338016_im104h.pdf"}'
+
+# Python (requests)
+import requests
+
+res = requests.post(
+    "https://${domain}/api/delete",
+    headers={"X-API-Key": "YOUR_API_TOKEN"},
+    json={"urls": ["https://${domain}/1794851338016_im104h.pdf"]}
+)
+print(res.json())</pre>
+    </div>
+
     <!-- Live Interactive Tester -->
     <div class="bg-zinc-900/40 border border-zinc-800 rounded-2xl p-6 space-y-4">
       <div class="flex items-center justify-between">
@@ -1985,7 +2743,7 @@ func main() {
 
       <div class="flex flex-col sm:flex-row gap-3 items-center">
         <input type="file" id="test-file-input" class="text-xs text-zinc-400 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-zinc-800 file:text-zinc-200 hover:file:bg-zinc-700 cursor-pointer w-full sm:w-auto" />
-        <button onclick="runLiveTest()" id="test-btn" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition">
+        <button type="button" onclick="runLiveTest()" id="test-btn" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-black font-semibold text-xs transition">
           Send API Request
         </button>
       </div>
@@ -1993,7 +2751,7 @@ func main() {
       <div id="tester-output-box" class="hidden space-y-2 pt-2">
         <div class="flex items-center justify-between text-xs">
           <span class="text-zinc-400">Response Status: <span id="tester-status" class="font-bold text-green-400">200 OK</span></span>
-          <button onclick="navigator.clipboard.writeText(document.getElementById('tester-json').textContent); showToast('JSON Copied!');" class="text-orange-400 hover:underline">Copy Response</button>
+          <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('tester-json').textContent); showToast('JSON Copied!');" class="text-orange-400 hover:underline">Copy Response</button>
         </div>
         <pre class="bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-xs mono text-zinc-300 overflow-x-auto"><code id="tester-json"></code></pre>
       </div>
@@ -2005,9 +2763,12 @@ func main() {
   </div>
 
   <script>
+    const snippetLabels = { curl: 'cURL', python: 'Python', js: 'JavaScript', php: 'PHP', go: 'Go' };
     function showCodeTab(lang) {
       document.querySelectorAll('.snippet-block').forEach(el => el.classList.add('hidden'));
       document.getElementById('code-' + lang).classList.remove('hidden');
+      const labelEl = document.getElementById('snippet-lang-label');
+      if (labelEl) labelEl.textContent = snippetLabels[lang] || lang;
       ['curl', 'python', 'js', 'php', 'go'].forEach(t => {
         const btn = document.getElementById('tab-btn-' + t);
         if (t === lang) btn.className = 'px-3 py-1.5 rounded-lg bg-orange-500 text-black font-semibold';
@@ -2035,12 +2796,15 @@ func main() {
       fd.append('file', input.files[0]);
 
       try {
-        const res = await fetch('/api/upload', { method: 'POST', body: fd });
+        let res = await fetch('/api/web-upload', { method: 'POST', body: fd });
+        if (!res.ok && (res.status === 404 || res.status === 405 || res.status === 413 || res.status >= 500)) {
+          res = await fetch('/upload', { method: 'POST', body: fd });
+        }
         const json = await res.json();
         document.getElementById('tester-status').textContent = res.status + ' ' + res.statusText;
         document.getElementById('tester-json').textContent = JSON.stringify(json, null, 2);
         document.getElementById('tester-output-box').classList.remove('hidden');
-        showToast('Request successful!');
+        showToast(res.ok ? 'Request successful!' : 'Request returned ' + res.status);
       } catch (err) {
         showToast('Error: ' + err.message);
       } finally {
@@ -2053,7 +2817,7 @@ func main() {
       if (e) e.preventDefault();
       const email = 'dhyeyhosts@gmail.com';
       const subject = encodeURIComponent(customSubject || 'Request for CommonThread Premium API Key');
-      const body = encodeURIComponent('Hi Dhyey,\n\nI would like to request a Premium Developer API key for my project.\n\nProject Name:\nExpected File Types:\nAverage File Size:\nEstimated Monthly Uploads:\n\nThanks!');
+      const body = encodeURIComponent('Hi Dhyey,\\n\\nI would like to request a Premium Developer API key for my project.\\n\\nProject Name:\\nExpected File Types:\\nAverage File Size:\\nEstimated Monthly Uploads:\\n\\nThanks!');
       const mailtoUrl = 'mailto:' + email + '?subject=' + subject + '&body=' + body;
       const gmailUrl = 'https://mail.google.com/mail/?view=cm&fs=1&to=' + email + '&su=' + subject + '&body=' + body;
 
@@ -2100,7 +2864,7 @@ function servePricingPage(domain) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pricing & Plans - CommonThread Media Host</title>
-  <meta name="description" content="Simple, predictable developer pricing for universal file and media hosting with Cloudflare R2 large file support.">
+  <meta name="description" content="Simple, predictable developer pricing for universal file and media hosting with high-speed Cloud storage large file support.">
   <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <script src="https://code.iconify.design/3/3.1.1/iconify.min.js"></script>
@@ -2118,7 +2882,7 @@ function servePricingPage(domain) {
         </div>
         <span class="font-bold text-lg tracking-tight">CommonThread <span class="text-orange-400 text-xs font-normal border border-orange-500/30 px-1.5 py-0.5 rounded-full bg-orange-500/10">Pricing</span></span>
       </a>
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3 justify-end">
         <a href="/docs" class="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium border border-zinc-800 transition flex items-center gap-1.5">
           <span class="iconify" data-icon="lucide:terminal"></span>
           <span>API Docs</span>
@@ -2144,12 +2908,12 @@ function servePricingPage(domain) {
         Host Any Media & File.<br/><span class="bg-gradient-to-r from-orange-400 to-amber-300 bg-clip-text text-transparent">Scale Without Limits.</span>
       </h1>
       <p class="text-zinc-400 text-sm sm:text-base leading-relaxed">
-        Start free with unlimited uploads up to 20MB, or upgrade to <strong>Cloudflare R2 High-Speed Storage</strong> for large files up to 500MB with zero bandwidth fees.
+        Start free with unlimited uploads up to 20MB, or upgrade to <strong>High-Speed Cloud Storage</strong> for 100MB single-POST uploads and up to 500MB via Multipart Upload with zero bandwidth fees.
       </p>
     </div>
 
     <!-- Pricing Cards Grid -->
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-8 items-stretch">
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-8 items-stretch max-w-4xl mx-auto">
       <!-- Free Tier -->
       <div class="bg-zinc-900/50 border border-zinc-800 rounded-3xl p-7 flex flex-col justify-between hover:border-zinc-700 transition space-y-6">
         <div class="space-y-4">
@@ -2175,7 +2939,7 @@ function servePricingPage(domain) {
             </li>
             <li class="flex items-center gap-2.5">
               <span class="iconify text-green-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span>Telegram Cloud Storage backend</span>
+              <span>Cloud storage</span>
             </li>
             <li class="flex items-center gap-2.5">
               <span class="iconify text-green-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
@@ -2191,20 +2955,21 @@ function servePricingPage(domain) {
             </li>
           </ul>
         </div>
-        <a href="/" class="w-full py-3 px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs text-center transition block">
-          Use Free Web Uploader
+        <a href="/request-api?plan=free" class="w-full py-3 px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs text-center transition flex items-center justify-center gap-1.5">
+          <span class="iconify" data-icon="lucide:key"></span>
+          <span>Request Free API &rarr;</span>
         </a>
       </div>
 
       <!-- Developer Pro / Premium (Highlighted) -->
-      <div class="bg-gradient-to-b from-orange-950/40 via-zinc-900/90 to-zinc-900 border-2 border-orange-500/50 rounded-3xl p-7 flex flex-col justify-between shadow-2xl shadow-orange-500/10 relative scale-105 space-y-6">
+      <div class="bg-gradient-to-b from-orange-950/40 via-zinc-900/90 to-zinc-900 border-2 border-orange-500/50 rounded-3xl p-7 flex flex-col justify-between shadow-2xl shadow-orange-500/10 relative md:scale-105 space-y-6">
         <div class="absolute -top-3.5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-gradient-to-r from-orange-500 to-amber-400 text-black font-extrabold text-[11px] uppercase tracking-wider shadow-md">
           Most Popular
         </div>
         <div class="space-y-4">
           <div class="flex justify-between items-center">
             <span class="text-sm font-semibold text-orange-400 uppercase tracking-wider">Developer Pro</span>
-            <span class="px-2.5 py-0.5 rounded-full bg-orange-500/20 text-orange-300 text-xs font-semibold">Cloudflare R2</span>
+            <span class="px-2.5 py-0.5 rounded-full bg-orange-500/20 text-orange-300 text-xs font-semibold">Cloud storage</span>
           </div>
           <div>
             <div class="flex items-baseline gap-1">
@@ -2216,11 +2981,11 @@ function servePricingPage(domain) {
           <ul class="space-y-3 text-xs text-zinc-200 border-t border-orange-500/20 pt-5">
             <li class="flex items-center gap-2.5">
               <span class="iconify text-orange-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span><strong>Up to 500 MB</strong> single file uploads</span>
+              <span><strong>Up to 100 MB</strong> single POST &bull; <strong>500 MB</strong> Multipart</span>
             </li>
             <li class="flex items-center gap-2.5">
               <span class="iconify text-orange-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span><strong>Cloudflare R2 Storage</strong> (High-speed S3 compatible)</span>
+              <span><strong>Cloud storage</strong> (High-speed S3 compatible)</span>
             </li>
             <li class="flex items-center gap-2.5">
               <span class="iconify text-orange-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
@@ -2249,52 +3014,6 @@ function servePricingPage(domain) {
           <span>Request Premium API Token &rarr;</span>
         </a>
       </div>
-
-      <!-- Enterprise Tier -->
-      <div class="bg-zinc-900/50 border border-zinc-800 rounded-3xl p-7 flex flex-col justify-between hover:border-zinc-700 transition space-y-6">
-        <div class="space-y-4">
-          <div class="flex justify-between items-center">
-            <span class="text-sm font-semibold text-zinc-400 uppercase tracking-wider">Enterprise</span>
-            <span class="px-2.5 py-0.5 rounded-full bg-zinc-800 text-zinc-300 text-xs font-medium">Custom Scale</span>
-          </div>
-          <div>
-            <div class="flex items-baseline gap-1">
-              <span class="text-4xl font-extrabold text-white">$29</span>
-              <span class="text-xs text-zinc-400">/ month</span>
-            </div>
-            <p class="text-xs text-zinc-400 mt-2">For high-volume platforms, enterprise storage, and custom SLAs.</p>
-          </div>
-          <ul class="space-y-3 text-xs text-zinc-300 border-t border-zinc-800/80 pt-5">
-            <li class="flex items-center gap-2.5">
-              <span class="iconify text-amber-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span><strong>Up to 2 GB+</strong> single file uploads</span>
-            </li>
-            <li class="flex items-center gap-2.5">
-              <span class="iconify text-amber-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span>Dedicated Cloudflare R2 bucket</span>
-            </li>
-            <li class="flex items-center gap-2.5">
-              <span class="iconify text-amber-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span>Custom domain branding (<code class="text-zinc-200">media.yourbrand.com</code>)</span>
-            </li>
-            <li class="flex items-center gap-2.5">
-              <span class="iconify text-amber-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span>Custom lifecycle & retention policies</span>
-            </li>
-            <li class="flex items-center gap-2.5">
-              <span class="iconify text-amber-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span>99.9% uptime SLA agreement</span>
-            </li>
-            <li class="flex items-center gap-2.5">
-              <span class="iconify text-amber-400 text-base shrink-0" data-icon="lucide:check-circle-2"></span>
-              <span>Dedicated Discord / Telegram direct channel</span>
-            </li>
-          </ul>
-        </div>
-        <a href="/contact" class="w-full py-3 px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs text-center transition block">
-          Contact Sales &rarr;
-        </a>
-      </div>
     </div>
 
     <!-- Feature Comparison Table -->
@@ -2307,45 +3026,38 @@ function servePricingPage(domain) {
               <th class="py-3 px-4 font-semibold">Feature</th>
               <th class="py-3 px-4 font-semibold">Free</th>
               <th class="py-3 px-4 font-semibold text-orange-400">Developer Pro</th>
-              <th class="py-3 px-4 font-semibold text-amber-400">Enterprise</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-zinc-800/60 text-zinc-300">
             <tr>
               <td class="py-3.5 px-4 font-medium text-white">Max Single File Size</td>
               <td class="py-3.5 px-4">20 MB</td>
-              <td class="py-3.5 px-4 font-bold text-orange-400">500 MB</td>
-              <td class="py-3.5 px-4 font-bold text-amber-400">2 GB+</td>
+              <td class="py-3.5 px-4 font-bold text-orange-400">100 MB (500 MB Multipart)</td>
             </tr>
             <tr>
               <td class="py-3.5 px-4 font-medium text-white">Storage Backend</td>
-              <td class="py-3.5 px-4">Telegram Cloud</td>
-              <td class="py-3.5 px-4">Telegram (&le; 20MB) & Cloudflare R2 (&gt; 20MB)</td>
-              <td class="py-3.5 px-4">Dedicated R2 Bucket</td>
+              <td class="py-3.5 px-4">Cloud storage</td>
+              <td class="py-3.5 px-4">Cloud storage</td>
             </tr>
             <tr>
               <td class="py-3.5 px-4 font-medium text-white">Bandwidth / Egress Fees</td>
-              <td class="py-3.5 px-4">$0 (Free)</td>
               <td class="py-3.5 px-4">$0 (Free)</td>
               <td class="py-3.5 px-4">$0 (Free)</td>
             </tr>
             <tr>
               <td class="py-3.5 px-4 font-medium text-white">Audio & Video Seeking (Range)</td>
               <td class="py-3.5 px-4">Included</td>
-              <td class="py-3.5 px-4">Ultra-fast Native R2</td>
-              <td class="py-3.5 px-4">Dedicated Edge Route</td>
+              <td class="py-3.5 px-4">Ultra-fast Native Streaming</td>
             </tr>
             <tr>
               <td class="py-3.5 px-4 font-medium text-white">Developer API Key Support</td>
               <td class="py-3.5 px-4">Yes</td>
               <td class="py-3.5 px-4">Priority Key</td>
-              <td class="py-3.5 px-4">Multi-token RBAC</td>
             </tr>
             <tr>
               <td class="py-3.5 px-4 font-medium text-white">Support</td>
               <td class="py-3.5 px-4">Community</td>
               <td class="py-3.5 px-4">Priority Email</td>
-              <td class="py-3.5 px-4">Dedicated SLA Line</td>
             </tr>
           </tbody>
         </table>
@@ -2372,9 +3084,9 @@ function servePricingPage(domain) {
           </p>
         </div>
         <div class="bg-zinc-900/50 border border-zinc-800 rounded-2xl p-5 space-y-2">
-          <h4 class="text-sm font-semibold text-white">How does Cloudflare R2 work?</h4>
+          <h4 class="text-sm font-semibold text-white">How does Cloud storage work?</h4>
           <p class="text-xs text-zinc-400 leading-relaxed">
-            Cloudflare R2 is an enterprise-grade, S3-compatible object storage designed for high throughput, zero egress bandwidth costs, and low latency across Cloudflare's global edge network.
+            Our Cloud storage architecture uses high-performance object storage designed for high throughput, zero egress bandwidth costs, and low latency across a global edge network.
           </p>
         </div>
         <div class="bg-zinc-900/50 border border-zinc-800 rounded-2xl p-5 space-y-2">
@@ -2400,7 +3112,7 @@ function servePricingPage(domain) {
       if (e) e.preventDefault();
       const email = 'dhyeyhosts@gmail.com';
       const subject = encodeURIComponent(customSubject || 'Request for CommonThread Premium API Key');
-      const body = encodeURIComponent('Hi Dhyey,\n\nI would like to request a Premium Developer API key for my project.\n\nProject Name:\nExpected File Types:\nAverage File Size:\nEstimated Monthly Uploads:\n\nThanks!');
+      const body = encodeURIComponent('Hi Dhyey,\\n\\nI would like to request a Premium Developer API key for my project.\\n\\nProject Name:\\nExpected File Types:\\nAverage File Size:\\nEstimated Monthly Uploads:\\n\\nThanks!');
       const mailtoUrl = 'mailto:' + email + '?subject=' + subject + '&body=' + body;
       const gmailUrl = 'https://mail.google.com/mail/?view=cm&fs=1&to=' + email + '&su=' + subject + '&body=' + body;
 
@@ -2462,7 +3174,7 @@ async function handleAdminListKeys(DATABASE, request, USERNAME, PASSWORD) {
   }
   try {
     await ensureApiKeysTable(DATABASE);
-    const result = await DATABASE.prepare('SELECT key, name, created_at, active, uploads_count, is_premium, max_size_mb FROM api_keys ORDER BY created_at DESC').all();
+    const result = await DATABASE.prepare('SELECT key, name, created_at, active, status, uploads_count, is_premium, max_size_mb, browser_cache_ttl, r2_multipart FROM api_keys ORDER BY created_at DESC').all();
     return new Response(JSON.stringify({ success: true, keys: result.results || [] }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' }
@@ -2486,27 +3198,40 @@ async function handleAdminCreateKey(DATABASE, request, USERNAME, PASSWORD) {
     await ensureApiKeysTable(DATABASE);
     let name = 'Developer Key';
     let isPremium = 0;
+    let browserCacheTtl = 300;
+    let r2Multipart = 0;
     try {
       const body = await request.json();
       if (body && body.name && body.name.trim()) name = body.name.trim();
       if (body && (body.is_premium === 1 || body.is_premium === true)) isPremium = 1;
+      if (body && body.browser_cache_ttl !== undefined && Number.isFinite(Number(body.browser_cache_ttl))) {
+        browserCacheTtl = Math.max(0, parseInt(body.browser_cache_ttl, 10));
+      }
+      if (isPremium && body && (body.r2_multipart === 1 || body.r2_multipart === true)) {
+        r2Multipart = 1;
+      }
     } catch {}
 
-    const maxSizeMb = isPremium ? 500 : 20;
+    const maxSizeMb = isPremium ? 100 : 20;
     const randomPart = Array.from(crypto.getRandomValues(new Uint8Array(16)))
       .map(b => b.toString(16).padStart(2, '0')).join('');
     const key = `ct_dev_${randomPart}`;
     const timestamp = Date.now();
 
-    await DATABASE.prepare('INSERT INTO api_keys (key, name, created_at, active, uploads_count, is_premium, max_size_mb) VALUES (?, ?, ?, 1, 0, ?, ?)')
-      .bind(key, name, timestamp, isPremium, maxSizeMb).run();
+    await DATABASE.prepare('INSERT INTO api_keys (key, name, created_at, active, status, uploads_count, is_premium, max_size_mb, browser_cache_ttl, r2_multipart) VALUES (?, ?, ?, 1, \'active\', 0, ?, ?, ?, ?)')
+      .bind(key, name, timestamp, isPremium, maxSizeMb, browserCacheTtl, r2Multipart).run();
 
     return new Response(JSON.stringify({
       success: true,
       key,
       name,
+      active: 1,
+      status: 'active',
       is_premium: isPremium,
       max_size_mb: maxSizeMb,
+      r2_multipart: r2Multipart,
+      multipart_max_mb: (isPremium && r2Multipart) ? 500 : 0,
+      browser_cache_ttl: browserCacheTtl,
       created_at: timestamp
     }), {
       status: 201,
@@ -2530,23 +3255,51 @@ async function handleAdminUpdateKey(DATABASE, request, USERNAME, PASSWORD) {
   try {
     await ensureApiKeysTable(DATABASE);
     const body = await request.json();
-    const { key, is_premium, max_size_mb } = body;
+    const { key, is_premium, max_size_mb, browser_cache_ttl, status, r2_multipart } = body;
     if (!key) {
       return new Response(JSON.stringify({ success: false, error: 'Missing key parameter' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
     }
 
-    const premiumVal = (is_premium === 1 || is_premium === true) ? 1 : 0;
-    const sizeVal = max_size_mb ? parseInt(max_size_mb, 10) : (premiumVal ? 500 : 20);
+    const existing = await DATABASE.prepare('SELECT is_premium, max_size_mb, browser_cache_ttl, active, status, r2_multipart FROM api_keys WHERE key = ?').bind(key).first();
+    const premiumVal = is_premium !== undefined
+      ? ((is_premium === 1 || is_premium === true) ? 1 : 0)
+      : (existing?.is_premium || 0);
+    const tierCapMb = premiumVal ? 100 : 20;
+    const sizeVal = max_size_mb !== undefined
+      ? Math.min(tierCapMb, Math.max(1, parseInt(max_size_mb, 10) || tierCapMb))
+      : (is_premium !== undefined ? tierCapMb : Math.min(tierCapMb, existing?.max_size_mb || tierCapMb));
+    const cacheTtlVal = browser_cache_ttl !== undefined && Number.isFinite(Number(browser_cache_ttl))
+      ? Math.max(0, parseInt(browser_cache_ttl, 10))
+      : (existing?.browser_cache_ttl !== undefined && existing?.browser_cache_ttl !== null ? Number(existing.browser_cache_ttl) : 300);
 
-    await DATABASE.prepare('UPDATE api_keys SET is_premium = ?, max_size_mb = ? WHERE key = ?')
-      .bind(premiumVal, sizeVal, key).run();
+    let statusVal = existing?.status || (existing?.active === -1 ? 'banned' : (existing?.active === 0 ? 'hold' : 'active'));
+    if (status !== undefined) {
+      const normalizedStatus = String(status).trim().toLowerCase();
+      if (!['active', 'hold', 'banned'].includes(normalizedStatus)) {
+        return new Response(JSON.stringify({ success: false, error: 'Invalid status. Use active, hold, or banned.' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      }
+      statusVal = normalizedStatus;
+    }
+    const activeVal = statusVal === 'banned' ? -1 : (statusVal === 'hold' ? 0 : 1);
+
+    let r2MultipartVal = r2_multipart !== undefined
+      ? ((r2_multipart === 1 || r2_multipart === true) ? 1 : 0)
+      : (existing?.r2_multipart === 1 ? 1 : 0);
+    if (!premiumVal) r2MultipartVal = 0;
+
+    await DATABASE.prepare('UPDATE api_keys SET is_premium = ?, max_size_mb = ?, browser_cache_ttl = ?, status = ?, active = ?, r2_multipart = ? WHERE key = ?')
+      .bind(premiumVal, sizeVal, cacheTtlVal, statusVal, activeVal, r2MultipartVal, key).run();
 
     return new Response(JSON.stringify({
       success: true,
-      message: `API Key switched to ${premiumVal ? 'Premium (500MB / R2)' : 'Free (20MB)'}`,
+      message: `API Key updated (${premiumVal ? 'Premium 100MB' : 'Free 20MB'}${r2MultipartVal ? ' + R2 Multipart' : ''}, status: ${statusVal}, browser cache: ${cacheTtlVal}s)`,
       key: key,
       is_premium: premiumVal,
-      max_size_mb: sizeVal
+      max_size_mb: sizeVal,
+      browser_cache_ttl: cacheTtlVal,
+      status: statusVal,
+      active: activeVal,
+      r2_multipart: r2MultipartVal
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' }
@@ -2584,6 +3337,99 @@ async function handleAdminDeleteKey(DATABASE, request, USERNAME, PASSWORD) {
   } catch (err) {
     return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
   }
+}
+
+async function handleAdminClusterRequest(request, env, DATABASE, USERNAME, PASSWORD) {
+  if (!authenticate(request, USERNAME, PASSWORD)) {
+    return new Response(JSON.stringify({ success: false, error: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'WWW-Authenticate': 'Basic realm="Admin"', 'Content-Type': 'application/json' }
+    });
+  }
+  if (!DATABASE) {
+    return new Response(JSON.stringify({ success: false, error: 'Database not bound' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  await ensureApiKeysTable(DATABASE);
+
+  if (request.method === 'GET') {
+    const cluster = await getClusterConfig(env, DATABASE);
+    return new Response(JSON.stringify({
+      success: true,
+      main_chat_id: cluster.mainChatId,
+      backup_chat_id: cluster.backupChatId,
+      bots: cluster.bots.map(b => ({
+        bot_id: b.botId,
+        masked_token: maskBotToken(b.token),
+        username: b.username || '',
+        source: b.source
+      }))
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  if (request.method === 'POST') {
+    try {
+      const body = await request.json();
+      if (body.action === 'add_bot') {
+        const token = String(body.token || '').trim();
+        if (!token || !token.includes(':')) {
+          return new Response(JSON.stringify({ success: false, error: 'Invalid Telegram bot token format' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+        const meRes = await fetch(`https://api.telegram.org/bot${token}/getMe`);
+        const meJson = await meRes.json().catch(() => ({}));
+        if (!meRes.ok || !meJson.ok) {
+          return new Response(JSON.stringify({ success: false, error: meJson.description || 'Token failed Telegram getMe verification' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+        const botId = await botIdFromToken(token);
+        const username = meJson.result?.username || '';
+        await DATABASE.prepare(`
+          INSERT INTO bot_pool (bot_id, token, username, active, created_at)
+          VALUES (?, ?, ?, 1, ?)
+          ON CONFLICT(bot_id) DO UPDATE SET token = excluded.token, username = excluded.username, active = 1
+        `).bind(botId, token, username, Date.now()).run();
+        return new Response(JSON.stringify({ success: true, bot_id: botId, username }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (body.action === 'save_channels') {
+        const mainChat = String(body.main_chat_id || '').trim();
+        const backupChat = String(body.backup_chat_id || '').trim();
+        const now = Date.now();
+        if (mainChat) {
+          await DATABASE.prepare(`
+            INSERT INTO channel_config (id, value, updated_at) VALUES ('main_chat_id', ?, ?)
+            ON CONFLICT(id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          `).bind(mainChat, now).run();
+        } else {
+          await DATABASE.prepare("DELETE FROM channel_config WHERE id = 'main_chat_id'").run();
+        }
+        if (backupChat) {
+          await DATABASE.prepare(`
+            INSERT INTO channel_config (id, value, updated_at) VALUES ('backup_chat_id', ?, ?)
+            ON CONFLICT(id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          `).bind(backupChat, now).run();
+        } else {
+          await DATABASE.prepare("DELETE FROM channel_config WHERE id = 'backup_chat_id'").run();
+        }
+        return new Response(JSON.stringify({ success: true, message: 'Channel replication settings saved' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      return new Response(JSON.stringify({ success: false, error: 'Unknown action' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    } catch (err) {
+      return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+    }
+  }
+
+  if (request.method === 'DELETE') {
+    const url = new URL(request.url);
+    const botId = url.searchParams.get('bot_id');
+    if (!botId) {
+      return new Response(JSON.stringify({ success: false, error: 'Missing bot_id' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    }
+    await DATABASE.prepare('DELETE FROM bot_pool WHERE bot_id = ?').bind(botId).run();
+    return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  return new Response('Method Not Allowed', { status: 405 });
 }
 
 async function handleAdminMediaApiRequest(DATABASE, request, USERNAME, PASSWORD) {
@@ -3036,6 +3882,116 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
     background: linear-gradient(135deg, #fde68a, #fcd34d);
     transform: scale(1.02);
   }
+  .badge-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+  }
+  .badge-status-active {
+    background: #dafbe1;
+    color: #116329;
+    border: 1px solid #4ac26b;
+  }
+  .badge-status-hold {
+    background: #fff8c5;
+    color: #9a6700;
+    border: 1px solid #d4a72c;
+  }
+  .badge-status-banned {
+    background: #ffebe9;
+    color: #cf222e;
+    border: 1px solid #ff8182;
+  }
+  .action-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+  .btn-hold {
+    background: #bf8700;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-hold:hover { background: #9a6700; }
+  .btn-resume {
+    background: #1a7f37;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-resume:hover { background: #116329; }
+  .btn-ban {
+    background: #82071e;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-ban:hover { background: #5c0414; }
+  .switch-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 20px;
+  }
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .slider {
+    position: absolute;
+    cursor: pointer;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background-color: #d0d7de;
+    transition: 0.2s;
+    border-radius: 20px;
+  }
+  .slider:before {
+    position: absolute;
+    content: "";
+    height: 14px;
+    width: 14px;
+    left: 3px;
+    bottom: 3px;
+    background-color: white;
+    transition: 0.2s;
+    border-radius: 50%;
+  }
+  .switch input:checked + .slider {
+    background-color: #0969da;
+  }
+  .switch input:checked + .slider:before {
+    transform: translateX(18px);
+  }
+  .switch input:disabled + .slider {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
   .new-token-alert {
     background: #dafbe1;
     border: 1px solid #4ac26b;
@@ -3313,63 +4269,346 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
       }
     }
   
-    // Developer API Tokens Management
+    // Developer API Tokens & Device Backups Management
     function switchAdminTab(tab) {
       const galleryView = document.getElementById('view-gallery');
+      const backupsView = document.getElementById('view-backups');
       const tokensView = document.getElementById('view-tokens');
+      const clusterView = document.getElementById('view-cluster');
       const tabGalleryBtn = document.getElementById('tab-gallery-btn');
+      const tabBackupsBtn = document.getElementById('tab-backups-btn');
       const tabTokensBtn = document.getElementById('tab-tokens-btn');
+      const tabClusterBtn = document.getElementById('tab-cluster-btn');
       const galleryActions = document.getElementById('gallery-actions');
+
+      galleryView.classList.add('hidden');
+      backupsView.classList.add('hidden');
+      tokensView.classList.add('hidden');
+      clusterView.classList.add('hidden');
+      tabGalleryBtn.classList.remove('active');
+      tabBackupsBtn.classList.remove('active');
+      tabTokensBtn.classList.remove('active');
+      tabClusterBtn.classList.remove('active');
 
       if (tab === 'gallery') {
         galleryView.classList.remove('hidden');
-        tokensView.classList.add('hidden');
         tabGalleryBtn.classList.add('active');
-        tabTokensBtn.classList.remove('active');
         if (selectedCount > 0) galleryActions.classList.remove('hidden');
+      } else if (tab === 'backups') {
+        backupsView.classList.remove('hidden');
+        tabBackupsBtn.classList.add('active');
+        galleryActions.classList.add('hidden');
+        loadDeviceBackups(0, '');
+      } else if (tab === 'cluster') {
+        clusterView.classList.remove('hidden');
+        tabClusterBtn.classList.add('active');
+        galleryActions.classList.add('hidden');
+        loadClusterConfig();
       } else {
-        galleryView.classList.add('hidden');
         tokensView.classList.remove('hidden');
-        tabGalleryBtn.classList.remove('active');
         tabTokensBtn.classList.add('active');
         galleryActions.classList.add('hidden');
         loadApiKeys();
       }
     }
 
+    async function loadClusterConfig() {
+      const tbody = document.getElementById('cluster-bots-body');
+      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;padding:20px;">Loading bot pool...</td></tr>';
+      try {
+        const res = await fetch('/admin/api/cluster');
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Failed to load');
+        document.getElementById('cluster-main-chat').value = data.main_chat_id || '';
+        document.getElementById('cluster-backup-chat').value = data.backup_chat_id || '';
+        if (!data.bots || data.bots.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;padding:20px;">No bots configured.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = data.bots.map(function(b) {
+          const actionBtn = b.source === 'env'
+            ? '<span style="font-size:11px;color:#656d76;">Env Secret</span>'
+            : '<button class="btn-revoke" onclick="removeClusterBot(\\'' + escapeHtml(b.bot_id) + '\\')">Remove</button>';
+          return '<tr>' +
+            '<td><code>' + escapeHtml(b.bot_id) + '</code></td>' +
+            '<td>' + (b.username ? '@' + escapeHtml(b.username) : '<span style="color:#888;">Env Bot</span>') + '</td>' +
+            '<td><code>' + escapeHtml(b.masked_token) + '</code></td>' +
+            '<td>' + actionBtn + '</td>' +
+          '</tr>';
+        }).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#cf222e;padding:20px;">' + escapeHtml(err.message) + '</td></tr>';
+      }
+    }
+
+    async function addClusterBot() {
+      const input = document.getElementById('new-bot-token');
+      const token = input.value.trim();
+      if (!token) return alert('Enter a Telegram bot token from @BotFather');
+      try {
+        const res = await fetch('/admin/api/cluster', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'add_bot', token })
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Failed to add bot');
+        input.value = '';
+        alert('Bot @' + (data.username || data.bot_id) + ' verified and added! Make sure it is Admin in both Main and Backup channels.');
+        loadClusterConfig();
+      } catch (err) {
+        alert('Error: ' + err.message);
+      }
+    }
+
+    async function removeClusterBot(botId) {
+      if (!confirm('Remove this bot from the active pool?')) return;
+      try {
+        const res = await fetch('/admin/api/cluster?bot_id=' + encodeURIComponent(botId), { method: 'DELETE' });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Remove failed');
+        loadClusterConfig();
+      } catch (err) {
+        alert('Error: ' + err.message);
+      }
+    }
+
+    async function saveClusterChannels() {
+      const mainChat = document.getElementById('cluster-main-chat').value.trim();
+      const backupChat = document.getElementById('cluster-backup-chat').value.trim();
+      try {
+        const res = await fetch('/admin/api/cluster', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'save_channels', main_chat_id: mainChat, backup_chat_id: backupChat })
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Save failed');
+        alert('Main & Backup channel replication settings saved!');
+        loadClusterConfig();
+      } catch (err) {
+        alert('Error: ' + err.message);
+      }
+    }
+
+    let currentBackupFolderId = 0;
+    async function loadDeviceBackups(folderId = 0, query = '') {
+      currentBackupFolderId = folderId;
+      const body = document.getElementById('backups-table-body');
+      const crumb = document.getElementById('backups-breadcrumb');
+      body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">Loading...</td></tr>';
+
+      try {
+        const params = new URLSearchParams();
+        if (query) params.set('q', query);
+        else if (folderId > 0) params.set('folder_id', String(folderId));
+        const res = await fetch('/admin/api/backups?' + params.toString());
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'Failed to load backups');
+
+        if (data.mode === 'roots') {
+          crumb.innerHTML = '<strong>All Devices &amp; Drives</strong>';
+          if (!data.roots.length) {
+            body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">No device backups yet. Run the desktop app or visit <a href="/backup" target="_blank">/backup</a>.</td></tr>';
+            return;
+          }
+          body.innerHTML = data.roots.map(function(r) {
+            return '<tr>' +
+              '<td><a href="#" onclick="loadDeviceBackups(' + r.root_id + '); return false;" style="font-weight:600;color:#0969da;text-decoration:none;">💻 ' + escapeHtml(r.device) + ' — ' + escapeHtml(r.root_path) + '</a></td>' +
+              '<td>' + (r.file_count || 0) + ' files</td>' +
+              '<td>' + formatBytes(r.total_bytes || 0) + '</td>' +
+              '<td><button class="btn-copy-token" onclick="loadDeviceBackups(' + r.root_id + ')">Open</button></td>' +
+            '</tr>';
+          }).join('');
+          return;
+        }
+
+        if (data.mode === 'search') {
+          crumb.innerHTML = '<a href="#" onclick="loadDeviceBackups(0); return false;">All Devices</a> &rsaquo; Search: <code>' + escapeHtml(data.query) + '</code>';
+        } else {
+          const f = data.folder;
+          const upBtn = data.parent_id
+            ? '<a href="#" onclick="loadDeviceBackups(' + data.parent_id + '); return false;">&larr; Up</a> | '
+            : '<a href="#" onclick="loadDeviceBackups(0); return false;">&larr; All Devices</a> | ';
+          crumb.innerHTML = upBtn + '<strong>' + escapeHtml(f.device) + '</strong>: <code>' + escapeHtml(f.rel_dir === '.' ? f.root_path : f.root_path + '/' + f.rel_dir) + '</code>';
+        }
+
+        let rowsHtml = '';
+        for (const sf of (data.folders || [])) {
+          rowsHtml += '<tr>' +
+            '<td><a href="#" onclick="loadDeviceBackups(' + sf.id + '); return false;" style="font-weight:600;color:#0969da;text-decoration:none;">📁 ' + escapeHtml(sf.folder_name || sf.rel_dir) + '</a></td>' +
+            '<td>Folder</td><td>-</td>' +
+            '<td><button class="btn-copy-token" onclick="loadDeviceBackups(' + sf.id + ')">Open</button></td>' +
+          '</tr>';
+        }
+        for (const bf of (data.files || [])) {
+          const dlUrl = '/admin/api/backup-download?id=' + bf.file_rowid;
+          rowsHtml += '<tr>' +
+            '<td>📄 ' + escapeHtml(bf.file_name || bf.rel_path) + '<div style="font-size:11px;color:#888;">' + escapeHtml(bf.rel_path) + '</div></td>' +
+            '<td>File</td>' +
+            '<td>' + formatBytes(bf.size || 0) + '</td>' +
+            '<td style="display:flex;gap:6px;">' +
+              '<a class="btn-copy-token" style="text-decoration:none;" href="' + dlUrl + '">Download</a>' +
+              '<button class="btn-revoke" onclick="deleteBackupFile(' + bf.file_rowid + ')">Delete</button>' +
+            '</td>' +
+          '</tr>';
+        }
+        body.innerHTML = rowsHtml || '<tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">Empty folder.</td></tr>';
+      } catch (err) {
+        body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#cf222e;padding:24px;">' + escapeHtml(err.message) + '</td></tr>';
+      }
+    }
+
+    function searchDeviceBackups() {
+      const q = document.getElementById('backup-search-input').value.trim();
+      loadDeviceBackups(0, q);
+    }
+
+    async function deleteBackupFile(fileRowId) {
+      if (!confirm('Move this backed-up file to Recently Deleted in Telegram (auto-purged after 7 days)?')) return;
+      try {
+        const res = await fetch('/admin/api/backup-delete?id=' + fileRowId, { method: 'DELETE' });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'Delete failed');
+        const q = document.getElementById('backup-search-input').value.trim();
+        loadDeviceBackups(currentBackupFolderId, q);
+      } catch (err) {
+        alert('Delete failed: ' + err.message);
+      }
+    }
+
+    function formatBytes(b) {
+      if (!b) return '0 B';
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+      return (b / 1073741824).toFixed(2) + ' GB';
+    }
+
     async function loadApiKeys() {
       const tbody = document.getElementById('tokens-table-body');
-      tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #888; padding: 20px;">Loading tokens...</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #888; padding: 20px;">Loading tokens...</td></tr>';
       try {
         const res = await fetch('/admin/api/keys');
         const data = await res.json();
         if (!data.success) throw new Error(data.error || 'Failed to load');
         if (!data.keys || data.keys.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #888; padding: 20px;">No developer tokens generated yet. Click "Generate API Token" above to create one.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #888; padding: 20px;">No developer tokens generated yet. Click "Generate API Token" above to create one.</td></tr>';
           return;
         }
+        const cacheOptions = [
+          [0, '0s (Revalidate)'],
+          [60, '1 min (60s)'],
+          [300, '5 min (300s)'],
+          [3600, '1 hr (3600s)'],
+          [86400, '1 day (86400s)'],
+          [31536000, '1 year']
+        ];
         tbody.innerHTML = data.keys.map(function(k) {
           const dateStr = new Date(k.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
           const isPrem = k.is_premium === 1;
+          const r2Mult = isPrem && k.r2_multipart === 1;
+          const keyStatus = k.status || (k.active === -1 ? 'banned' : (k.active === 0 ? 'hold' : 'active'));
+          const ttl = (k.browser_cache_ttl !== undefined && k.browser_cache_ttl !== null) ? Number(k.browser_cache_ttl) : 300;
+          const escKey = escapeHtml(k.key);
           const tierBtn = isPrem
-            ? '<button class="badge-tier badge-premium" onclick="toggleKeyTier(\\'' + escapeHtml(k.key) + '\\', 0)" title="Click to switch to Free (20MB)">Premium (500MB) <span style="font-size:10px; opacity:0.8;">&harr; Free</span></button>'
-            : '<button class="badge-tier badge-free" onclick="toggleKeyTier(\\'' + escapeHtml(k.key) + '\\', 1)" title="Click to switch to Premium (500MB)">Free (20MB) <span style="font-size:10px; opacity:0.8;">&harr; Upgrade</span></button>';
+            ? '<button class="badge-tier badge-premium" onclick="toggleKeyTier(\\'' + escKey + '\\', 0)" title="Click to switch to Free (20MB)">Premium (100MB) <span style="font-size:10px; opacity:0.8;">&harr; Free</span></button>'
+            : '<button class="badge-tier badge-free" onclick="toggleKeyTier(\\'' + escKey + '\\', 1)" title="Click to switch to Premium (100MB)">Free (20MB) <span style="font-size:10px; opacity:0.8;">&harr; Upgrade</span></button>';
+          const multipartToggle = '<div class="switch-wrap">' +
+            '<label class="switch" title="' + (isPrem ? 'Toggle R2 Multipart Upload (up to 500MB)' : 'Requires Premium Tier') + '">' +
+            '<input type="checkbox" ' + (r2Mult ? 'checked' : '') + ' ' + (isPrem ? '' : 'disabled') + ' onchange="toggleR2Multipart(\\'' + escKey + '\\', this.checked)" />' +
+            '<span class="slider"></span></label>' +
+            '<span style="font-size:11px; color:' + (r2Mult ? '#0969da' : '#656d76') + '; font-weight:' + (r2Mult ? '700' : '500') + ';">' + (r2Mult ? '500MB' : (isPrem ? 'Off' : 'N/A')) + '</span>' +
+            '</div>';
+          const statusBadge = keyStatus === 'banned'
+            ? '<span class="badge-status badge-status-banned">Banned</span>'
+            : (keyStatus === 'hold'
+              ? '<span class="badge-status badge-status-hold">On Hold</span>'
+              : '<span class="badge-status badge-status-active">Active</span>');
+          let statusActions = '';
+          if (keyStatus === 'active') {
+            statusActions = '<button class="btn-hold" onclick="setKeyStatus(\\'' + escKey + '\\', \\'hold\\')">Hold</button>' +
+              '<button class="btn-ban" onclick="setKeyStatus(\\'' + escKey + '\\', \\'banned\\')">Ban</button>';
+          } else if (keyStatus === 'hold') {
+            statusActions = '<button class="btn-resume" onclick="setKeyStatus(\\'' + escKey + '\\', \\'active\\')">Resume</button>' +
+              '<button class="btn-ban" onclick="setKeyStatus(\\'' + escKey + '\\', \\'banned\\')">Ban</button>';
+          } else {
+            statusActions = '<button class="btn-resume" onclick="setKeyStatus(\\'' + escKey + '\\', \\'active\\')">Unban</button>';
+          }
+          let optsHtml = cacheOptions.map(function(o) {
+            return '<option value="' + o[0] + '"' + (o[0] === ttl ? ' selected' : '') + '>' + o[1] + '</option>';
+          }).join('');
+          if (!cacheOptions.some(function(o) { return o[0] === ttl; })) {
+            optsHtml = '<option value="' + ttl + '" selected>' + ttl + 's</option>' + optsHtml;
+          }
+          const cacheSelect = '<select class="token-input" style="padding:4px 8px;font-size:12px;background:white;" onchange="updateKeyCacheTtl(\\'' + escKey + '\\', this.value)">' + optsHtml + '</select>';
           return '<tr>' +
             '<td><strong>' + escapeHtml(k.name) + '</strong></td>' +
-            '<td><code class="token-code">' + escapeHtml(k.key) + '</code><button class="btn-copy-token" onclick="copyText(\\'' + escapeHtml(k.key) + '\\')">Copy</button></td>' +
+            '<td><code class="token-code">' + escKey + '</code><button class="btn-copy-token" onclick="copyText(\\'' + escKey + '\\')">Copy</button></td>' +
             '<td>' + tierBtn + '</td>' +
+            '<td>' + multipartToggle + '</td>' +
+            '<td>' + statusBadge + '</td>' +
+            '<td>' + cacheSelect + '</td>' +
             '<td>' + dateStr + '</td>' +
             '<td>' + (k.uploads_count || 0) + '</td>' +
-            '<td><button class="btn-revoke" onclick="revokeApiKey(\\'' + escapeHtml(k.key) + '\\')">Revoke</button></td>' +
+            '<td><div class="action-group">' + statusActions + '<button class="btn-revoke" onclick="revokeApiKey(\\'' + escKey + '\\')">Revoke</button></div></td>' +
           '</tr>';
         }).join('');
       } catch (err) {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #cf222e; padding: 20px;">Failed to load tokens: ' + err.message + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #cf222e; padding: 20px;">Failed to load tokens: ' + err.message + '</td></tr>';
+      }
+    }
+
+    async function setKeyStatus(key, newStatus) {
+      const label = newStatus === 'hold' ? 'put this API key on temporary HOLD' : (newStatus === 'banned' ? 'BAN this API key' : 'REACTIVATE this API key');
+      if (!confirm('Are you sure you want to ' + label + '?')) return;
+      try {
+        const res = await fetch('/admin/api/keys', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key, status: newStatus })
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Status update failed');
+        loadApiKeys();
+      } catch (err) {
+        alert('Failed to update API key status: ' + err.message);
+      }
+    }
+
+    async function toggleR2Multipart(key, enabled) {
+      try {
+        const res = await fetch('/admin/api/keys', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key, r2_multipart: enabled ? 1 : 0 })
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Update failed');
+        loadApiKeys();
+      } catch (err) {
+        alert('Failed to update R2 Multipart setting: ' + err.message);
+        loadApiKeys();
+      }
+    }
+
+    async function updateKeyCacheTtl(key, ttl) {
+      try {
+        const res = await fetch('/admin/api/keys', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key, browser_cache_ttl: parseInt(ttl, 10) })
+        });
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Update failed');
+      } catch (err) {
+        alert('Failed to update browser cache TTL: ' + err.message);
+        loadApiKeys();
       }
     }
 
     async function toggleKeyTier(key, newTier) {
-      const tierName = newTier === 1 ? 'Premium (500MB / Cloudflare R2)' : 'Free (20MB / Telegram)';
+      const tierName = newTier === 1 ? 'Premium (100MB / Cloudflare R2)' : 'Free (20MB / Telegram)';
       if (!confirm('Switch this API key to ' + tierName + '?')) return;
       try {
         const res = await fetch('/admin/api/keys', {
@@ -3389,17 +4628,22 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
     async function createNewApiKey() {
       const nameInput = document.getElementById('new-token-name');
       const tierSelect = document.getElementById('new-token-tier');
+      const cacheSelect = document.getElementById('new-token-cache');
+      const r2MultipartCheck = document.getElementById('new-token-r2-multipart');
       const name = nameInput.value.trim() || 'Developer Key';
       const isPremium = tierSelect ? parseInt(tierSelect.value, 10) : 0;
+      const browserCacheTtl = cacheSelect ? parseInt(cacheSelect.value, 10) : 300;
+      const r2Multipart = (isPremium === 1 && r2MultipartCheck && r2MultipartCheck.checked) ? 1 : 0;
       try {
         const res = await fetch('/admin/api/keys', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: name, is_premium: isPremium })
+          body: JSON.stringify({ name: name, is_premium: isPremium, browser_cache_ttl: browserCacheTtl, r2_multipart: r2Multipart })
         });
         const data = await res.json();
         if (!data.success) throw new Error(data.error || 'Creation failed');
         nameInput.value = '';
+        if (r2MultipartCheck) r2MultipartCheck.checked = false;
         latestCreatedToken = data.key;
         document.getElementById('new-token-value').textContent = data.key;
         document.getElementById('new-token-alert').style.display = 'block';
@@ -3449,8 +4693,11 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
     <div class="header">
       <div class="header-left">
         <div class="nav-tabs">
-          <button id="tab-gallery-btn" class="nav-tab active" onclick="switchAdminTab('gallery')">Media Gallery (<span id="total-count">${totalCount}</span>)</button>
+          <button id="tab-gallery-btn" class="nav-tab active" onclick="switchAdminTab('gallery')">☁️ Cloud Storage (<span id="total-count">${totalCount}</span>)</button>
+          <button id="tab-backups-btn" class="nav-tab" onclick="switchAdminTab('backups')">💻 Device Backups</button>
           <button id="tab-tokens-btn" class="nav-tab" onclick="switchAdminTab('tokens')">Developer API Tokens</button>
+          <button id="tab-cluster-btn" class="nav-tab" onclick="switchAdminTab('cluster')">🤖 Bot Pool &amp; Backup Channel</button>
+          <a href="/backup" target="_blank" class="nav-link">Device Backup Uploader &rarr;</a>
           <a href="/pricing" target="_blank" class="nav-link">Pricing & Plans &rarr;</a>
           <a href="/docs" target="_blank" class="nav-link">API Docs &rarr;</a>
           <a href="/request-api" target="_blank" class="nav-link">Request Key &rarr;</a>
@@ -3488,19 +4735,103 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
       </div>
     </div>
 
+    <!-- Device Backups View (Google Drive style) -->
+    <div id="view-backups" class="hidden">
+      <div class="token-section">
+        <div class="token-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+            <h3 style="margin:0;">Device Backups (PC / Laptop / Mobile)</h3>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input type="text" id="backup-search-input" class="token-input" style="min-width:240px;" placeholder="Fuzzy search files or folders (e.g. bueger)..." onkeydown="if(event.key==='Enter')searchDeviceBackups()" />
+              <button class="btn-primary" onclick="searchDeviceBackups()">Search</button>
+              <button class="btn-copy-token" style="padding:8px 12px;" onclick="document.getElementById('backup-search-input').value='';loadDeviceBackups(0,'')">All Devices</button>
+            </div>
+          </div>
+          <div id="backups-breadcrumb" style="font-size:13px;color:#57606a;margin-bottom:10px;">All Devices &amp; Drives</div>
+          <div class="table-responsive">
+            <table class="token-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Type</th>
+                  <th>Size</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="backups-table-body">
+                <tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">Open this tab to load device backups.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bot Pool & Backup Channel View -->
+    <div id="view-cluster" class="hidden">
+      <div class="token-section">
+        <div class="token-card">
+          <h3>Channel Replication &amp; Failover</h3>
+          <p>Every Telegram upload is stored in your <strong>Main Channel</strong> and automatically replicated to your <strong>Backup Channel</strong>. If Main is ever deleted, uploads and downloads automatically fail over to Backup.</p>
+          <div class="token-form" style="margin-bottom:10px;">
+            <input type="text" id="cluster-main-chat" class="token-input" placeholder="Main Channel Chat ID (e.g. -100...)" />
+            <input type="text" id="cluster-backup-chat" class="token-input" placeholder="Backup Replica Channel Chat ID (e.g. -100...)" />
+            <button class="btn-primary" onclick="saveClusterChannels()">Save Channels</button>
+          </div>
+          <p style="font-size:12px;color:#57606a;margin:0;">Important: Add <strong>every bot in your pool</strong> as Administrator in both Main and Backup channels so any surviving bot can read/forward messages if another bot or channel is deleted.</p>
+        </div>
+
+        <div class="token-card">
+          <h3>Bot Worker Pool (Load Balancing + Failover)</h3>
+          <p>Add multiple Telegram bot tokens to spread upload/download load. If one bot token is deleted or rate-limited, the remaining bots automatically handle existing and new files.</p>
+          <div class="token-form">
+            <input type="password" id="new-bot-token" class="token-input" placeholder="Paste Telegram Bot Token (123456:ABC...)" />
+            <button class="btn-primary" onclick="addClusterBot()">Verify &amp; Add Bot</button>
+          </div>
+          <div style="overflow-x:auto;margin-top:14px;">
+            <table class="token-table">
+              <thead>
+                <tr>
+                  <th>Bot ID</th>
+                  <th>Username</th>
+                  <th>Token</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="cluster-bots-body">
+                <tr><td colspan="4" style="text-align:center;color:#888;padding:20px;">Open this tab to load bot pool.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Developer Tokens View -->
     <div id="view-tokens" class="hidden">
       <div class="token-section">
         <!-- Create Token Card -->
         <div class="token-card">
           <h3>Issue New Developer API Token</h3>
-          <p>Generate an API key for an external developer, mobile app, bot, or script. Choose Free (20MB) or Premium (500MB / R2).</p>
+          <p>Generate an API key for an external developer, mobile app, bot, or script. Choose Free (20MB) or Premium (100MB single POST / up to 500MB with R2 Multipart Upload).</p>
           <div class="token-form">
             <input type="text" id="new-token-name" class="token-input" placeholder="Developer / Application Name (e.g. Discord Bot, App Client)" />
             <select id="new-token-tier" class="token-input" style="flex: 0 0 190px; min-width: 170px; background: white;">
               <option value="0">Free Tier (20MB)</option>
-              <option value="1">Premium Tier (500MB)</option>
+              <option value="1">Premium Tier (100MB / R2)</option>
             </select>
+            <select id="new-token-cache" class="token-input" style="flex: 0 0 185px; min-width: 165px; background: white;" title="Browser Cache max-age">
+              <option value="300" selected>Browser Cache: 5 min</option>
+              <option value="60">Browser Cache: 1 min</option>
+              <option value="0">Browser Cache: 0s (Revalidate)</option>
+              <option value="3600">Browser Cache: 1 hr</option>
+              <option value="86400">Browser Cache: 1 day</option>
+              <option value="31536000">Browser Cache: 1 year</option>
+            </select>
+            <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: #24292f; padding: 7px 10px; border: 1px solid #d0d7de; border-radius: 6px; background: #f6f8fa; cursor: pointer; user-select: none;" title="Allow >100MB chunked uploads up to 500MB (Premium tier only)">
+              <input type="checkbox" id="new-token-r2-multipart" />
+              <span>R2 Multipart (&le;500MB)</span>
+            </label>
             <button class="btn-primary" onclick="createNewApiKey()">Generate API Token</button>
           </div>
           <div id="new-token-alert" class="new-token-alert">
@@ -3526,13 +4857,16 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
                   <th>Name / Application</th>
                   <th>API Token</th>
                   <th>Plan Tier (Click to Toggle)</th>
+                  <th>R2 Multipart</th>
+                  <th>Status</th>
+                  <th>Browser Cache</th>
                   <th>Created</th>
                   <th>Uploads</th>
-                  <th>Action</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="tokens-table-body">
-                <tr><td colspan="6" style="text-align: center; color: #888; padding: 20px;">Loading tokens...</td></tr>
+                <tr><td colspan="9" style="text-align: center; color: #888; padding: 20px;">Loading tokens...</td></tr>
               </tbody>
             </table>
           </div>
@@ -3540,16 +4874,23 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
 
         <!-- Developer Integration Snippets -->
         <div class="token-card">
-          <h3>Developer Upload Examples</h3>
-          <p>Share these examples with developers so they can upload any file to your host:</p>
+          <h3>Developer Upload &amp; Delete Examples</h3>
+          <p>Share these examples with developers so they can upload or delete files using their API token:</p>
           <div style="background: #1f2328; color: #e6edf3; padding: 14px; border-radius: 8px; font-family: monospace; font-size: 12px; overflow-x: auto; margin-bottom: 10px;">
 # cURL (Upload any file: image, pdf, .bat, .txt, etc.)
 curl -X POST https://${domain}/api/upload \\
   -H "X-API-Key: YOUR_API_TOKEN" \\
   -F "file=@/path/to/file.pdf"
           </div>
+          <div style="background: #1f2328; color: #e6edf3; padding: 14px; border-radius: 8px; font-family: monospace; font-size: 12px; overflow-x: auto; margin-bottom: 10px;">
+# cURL (Delete file using the same X-API-Key)
+curl -X POST https://${domain}/api/delete \\
+  -H "X-API-Key: YOUR_API_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"url": "https://${domain}/YOUR_FILE_URL.pdf"}'
+          </div>
           <div style="background: #1f2328; color: #e6edf3; padding: 14px; border-radius: 8px; font-family: monospace; font-size: 12px; overflow-x: auto;">
-# Python (requests)
+# Python (requests) - Upload &amp; Delete
 import requests
 
 res = requests.post(
@@ -3557,7 +4898,16 @@ res = requests.post(
     headers={"X-API-Key": "YOUR_API_TOKEN"},
     files={"file": open("script.bat", "rb")}
 )
-print("File URL:", res.json()["url"])
+file_url = res.json()["url"]
+print("File URL:", file_url)
+
+# Delete the file later using the same token
+del_res = requests.post(
+    "https://${domain}/api/delete",
+    headers={"X-API-Key": "YOUR_API_TOKEN"},
+    json={"url": file_url}
+)
+print("Deleted:", del_res.json())
           </div>
         </div>
       </div>
@@ -3659,7 +5009,7 @@ async function handleBingImagesRequest(request) {
   return response;
 }
 
-async function handleDeleteImagesRequest(request, DATABASE, USERNAME, PASSWORD) {
+async function handleDeleteImagesRequest(request, env, DATABASE, USERNAME, PASSWORD) {
   if (!authenticate(request, USERNAME, PASSWORD)) {
     return new Response('Unauthorized', { status: 401, headers: { 'WWW-Authenticate': 'Basic realm="Admin"' } });
   }
@@ -3672,6 +5022,21 @@ async function handleDeleteImagesRequest(request, DATABASE, USERNAME, PASSWORD) 
       return new Response(JSON.stringify({ message: 'There are no items to delete' }), { status: 400 });
     }
     const placeholders = keysToDelete.map(() => '?').join(',');
+    if (env?.R2_BUCKET) {
+      let rows = [];
+      try {
+        const res = await DATABASE.prepare(`SELECT fileId, storage_type FROM media WHERE url IN (${placeholders})`).bind(...keysToDelete).all();
+        rows = res.results || [];
+      } catch {
+        const res = await DATABASE.prepare(`SELECT fileId FROM media WHERE url IN (${placeholders})`).bind(...keysToDelete).all();
+        rows = res.results || [];
+      }
+      for (const row of rows) {
+        if (row.storage_type === 'r2' || (row.fileId && row.fileId.startsWith('r2_'))) {
+          await env.R2_BUCKET.delete(row.fileId).catch(() => {});
+        }
+      }
+    }
     const result = await DATABASE.prepare(`DELETE FROM media WHERE url IN (${placeholders})`).bind(...keysToDelete).run();
     if (result.changes === 0) {
       return new Response(JSON.stringify({ message: 'No items found to delete' }), { status: 404 });

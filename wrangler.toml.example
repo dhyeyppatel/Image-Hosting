@@ -8,13 +8,24 @@ binding = "DATABASE"
 database_name = "ar_hosting_db"
 database_id = "<YOUR_D1_DATABASE_ID>"
 
+# Cloudflare R2 Object Storage Binding (Required for Premium uploads > 20MB & R2 Multipart)
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "<YOUR_R2_BUCKET_NAME>"
+
 # Environment Variables
 [vars]
-DOMAIN = "ar-hosting.pages.dev" # Your deployed Pages / Workers domain (without protocol)
+DOMAIN = "media-hosting.dhyeyp254.workers.dev" # Your deployed Pages / Workers domain (without protocol)
 USERNAME = "admin" # Required: Username for /admin, /admin/api/media, and /delete-images
 PASSWORD = "your_secure_password" # Required: Password for /admin, /admin/api/media, and /delete-images
 ENABLE_AUTH = "false" # Optional: Set to "true" to lock root (/) and uploads (/upload, /hosturl) behind Basic Auth
-TG_BOT_TOKEN = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz" # Telegram Bot API token from @BotFather
-TG_CHAT_ID = "-1001234567890" # Telegram Channel / Group ID where media is stored
+TG_BOT_TOKEN = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz" # Primary Telegram Bot API token from @BotFather
+TG_BOT_TOKENS = "" # Optional: comma-separated extra bot worker tokens for load balancing & failover
+TG_CHAT_ID = "-1001234567890" # Main Telegram Channel / Group ID where media is stored
+TG_BACKUP_CHAT_ID = "" # Optional: Backup replica Channel ID (receives copy of every upload + failover)
 MAX_SIZE_MB = "20" # Optional: Max upload file size in MB (default: 20)
 API_KEY = "" # Optional: Secret developer API Key to restrict /api/1/upload and /api/upload. If left blank, API uploads are open.
+
+# Auto-purge "Recently Deleted" device backup items after 7 days
+[triggers]
+crons = ["0 */6 * * *"]

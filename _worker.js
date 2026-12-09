@@ -4174,29 +4174,36 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
       if (!confirmation) return;
   
       const keysToDelete = Array.from(selectedKeys);
-      const response = await fetch('/delete-images', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(keysToDelete)
-      });
-      if (response.ok) {
-        alert('The selected media has been deleted');
-        // Remove deleted items from DOM
-        keysToDelete.forEach(key => {
-          const container = document.querySelector('.media-container[data-key="' + key + '"]');
-          if (container) container.remove();
+      try {
+        const response = await fetch('/delete-images', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(keysToDelete)
         });
-        // Update counters
-        loadedCount -= keysToDelete.length;
-        totalCount -= keysToDelete.length;
-        selectedKeys.clear();
-        selectedCount = 0;
-        updateStats();
-        updateDeleteButton();
-      } else {
-        alert('Deletion failed');
+        if (response.ok) {
+          alert('The selected media has been deleted');
+          keysToDelete.forEach(key => {
+            const container = document.querySelector('.media-container[data-key="' + key + '"]');
+            if (container) container.remove();
+          });
+          loadedCount -= keysToDelete.length;
+          totalCount -= keysToDelete.length;
+          selectedKeys.clear();
+          selectedCount = 0;
+          updateStats();
+          updateDeleteButton();
+        } else {
+          let errMsg = 'HTTP ' + response.status;
+          try {
+            const errJson = await response.json();
+            errMsg = errJson.error || errJson.message || errMsg;
+          } catch {}
+          alert('Deletion failed: ' + errMsg);
+        }
+      } catch (err) {
+        alert('Deletion failed: ' + err.message);
       }
     }
   
@@ -5194,38 +5201,42 @@ async function handleDeleteImagesRequest(request, env, DATABASE, USERNAME, PASSW
   try {
     const keysToDelete = await request.json();
     if (!Array.isArray(keysToDelete) || keysToDelete.length === 0) {
-      return new Response(JSON.stringify({ message: 'There are no items to delete' }), { status: 400 });
+      return new Response(JSON.stringify({ message: 'There are no items to delete' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
     }
-    const placeholders = keysToDelete.map(() => '?').join(',');
-    if (env?.R2_BUCKET) {
-      let rows = [];
-      try {
-        const res = await DATABASE.prepare(`SELECT fileId, storage_type FROM media WHERE url IN (${placeholders})`).bind(...keysToDelete).all();
-        rows = res.results || [];
-      } catch {
-        const res = await DATABASE.prepare(`SELECT fileId FROM media WHERE url IN (${placeholders})`).bind(...keysToDelete).all();
-        rows = res.results || [];
-      }
-      for (const row of rows) {
-        if (row.storage_type === 'r2' || (row.fileId && row.fileId.startsWith('r2_'))) {
-          await env.R2_BUCKET.delete(row.fileId).catch(() => {});
+    let totalChanges = 0;
+    const batchSize = 50;
+    for (let i = 0; i < keysToDelete.length; i += batchSize) {
+      const batch = keysToDelete.slice(i, i + batchSize);
+      const placeholders = batch.map(() => '?').join(',');
+      if (env?.R2_BUCKET) {
+        let rows = [];
+        try {
+          const res = await DATABASE.prepare(`SELECT fileId, storage_type FROM media WHERE url IN (${placeholders})`).bind(...batch).all();
+          rows = res.results || [];
+        } catch {
+          const res = await DATABASE.prepare(`SELECT fileId FROM media WHERE url IN (${placeholders})`).bind(...batch).all();
+          rows = res.results || [];
+        }
+        for (const row of rows) {
+          if (row.storage_type === 'r2' || (row.fileId && row.fileId.startsWith('r2_'))) {
+            await env.R2_BUCKET.delete(row.fileId).catch(() => {});
+          }
         }
       }
+      const result = await DATABASE.prepare(`DELETE FROM media WHERE url IN (${placeholders})`).bind(...batch).run();
+      totalChanges += Number(result?.meta?.changes ?? result?.changes ?? 0);
     }
-    const result = await DATABASE.prepare(`DELETE FROM media WHERE url IN (${placeholders})`).bind(...keysToDelete).run();
-    if (result.changes === 0) {
-      return new Response(JSON.stringify({ message: 'No items found to delete' }), { status: 404 });
+    if (totalChanges === 0) {
+      return new Response(JSON.stringify({ message: 'No items found to delete' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
     }
     const cache = caches.default;
     for (const url of keysToDelete) {
-      const cacheKey = new Request(url);
-      const cachedResponse = await cache.match(cacheKey);
-      if (cachedResponse) {
-        await cache.delete(cacheKey);
-      }
+      try {
+        await cache.delete(new Request(url)).catch(() => {});
+      } catch {}
     }
-    return new Response(JSON.stringify({ message: 'Deleted successfully' }), { status: 200 });
+    return new Response(JSON.stringify({ message: 'Deleted successfully', deleted: totalChanges }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   } catch (error) {
-    return new Response(JSON.stringify({ error: 'Deletion failed', details: error.message }), { status: 500 });
+    return new Response(JSON.stringify({ error: 'Deletion failed', details: error.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
   }
 }

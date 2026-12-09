@@ -36,6 +36,10 @@
       "destination": "https://media-hosting.dhyeyp254.workers.dev/api/1/upload"
     },
     {
+      "source": "/api/upload/(.*)",
+      "destination": "https://media-hosting.dhyeyp254.workers.dev/api/upload/$1"
+    },
+    {
       "source": "/api/upload",
       "destination": "https://media-hosting.dhyeyp254.workers.dev/api/upload"
     },
@@ -50,6 +54,26 @@
     {
       "source": "/api/delete",
       "destination": "https://media-hosting.dhyeyp254.workers.dev/api/delete"
+    },
+    {
+      "source": "/delete-images",
+      "destination": "https://media-hosting.dhyeyp254.workers.dev/delete-images"
+    },
+    {
+      "source": "/backup(.*)",
+      "destination": "https://media-hosting.dhyeyp254.workers.dev/backup$1"
+    },
+    {
+      "source": "/api/backup(.*)",
+      "destination": "https://media-hosting.dhyeyp254.workers.dev/api/backup$1"
+    },
+    {
+      "source": "/api/verify-chat",
+      "destination": "https://media-hosting.dhyeyp254.workers.dev/api/verify-chat"
+    },
+    {
+      "source": "/telegram-webhook",
+      "destination": "https://media-hosting.dhyeyp254.workers.dev/telegram-webhook"
     },
     {
       "source": "/admin(.*)",

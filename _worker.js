@@ -1555,6 +1555,13 @@ async function handleApiDeleteRequest(request, env, DATABASE, USERNAME, PASSWORD
     const isAdmin = authenticate(request, USERNAME, PASSWORD);
     const keyCheck = !isAdmin ? await validateApiKey(request, env, bodyKey, false) : { valid: true, name: 'Admin' };
 
+    if (!isAdmin && !token && !keyCheck.valid && keyCheck.statusCode === 403) {
+      return new Response(JSON.stringify({ success: false, error: keyCheck.error || 'API key is held or banned.' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+
     const deleted = [];
     const failed = [];
     const cache = caches.default;
@@ -1580,10 +1587,9 @@ async function handleApiDeleteRequest(request, env, DATABASE, USERNAME, PASSWORD
       if (!authorized && token && record.delete_token && record.delete_token === token) {
         authorized = true;
       }
-      if (!authorized && keyCheck.valid) {
-        if (!keyCheck.key || keyCheck.name === 'Environment Key' || !record.api_key || record.api_key === keyCheck.key) {
-          authorized = true;
-        }
+      // Strict per-key ownership: a developer API key can ONLY delete files uploaded under that exact key
+      if (!authorized && keyCheck.valid && keyCheck.key && record.api_key && record.api_key === keyCheck.key) {
+        authorized = true;
       }
 
       if (!authorized) {

@@ -168,7 +168,7 @@ export default {
     if (pathname === '/admin/api/cluster') {
       return await handleAdminClusterRequest(request, env, DATABASE, USERNAME, PASSWORD);
     }
-    if (pathname === '/delete-images') {
+    if (pathname === '/admin/api/delete' || pathname === '/delete-images') {
       return await handleDeleteImagesRequest(request, env, DATABASE, USERNAME, PASSWORD);
     }
 
@@ -4175,7 +4175,7 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
   
       const keysToDelete = Array.from(selectedKeys);
       try {
-        const response = await fetch('/delete-images', {
+        const response = await fetch('/admin/api/delete', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json'

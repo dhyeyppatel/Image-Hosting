@@ -2719,7 +2719,7 @@ curl -X POST https://${domain}/api/upload/complete \\
         </h3>
         <span class="text-xs mono px-2.5 py-1 rounded-lg bg-zinc-800 text-zinc-300">POST / DELETE https://${domain}/api/delete</span>
       </div>
-      <p class="text-xs text-zinc-400">Delete files using the same <code class="text-zinc-200">X-API-Key</code> (or <code class="text-zinc-200">Authorization: Bearer</code>, <code class="text-zinc-200">?key=</code>, or <code class="text-zinc-200">delete_token</code>). Removes from Cloud storage and edge cache.</p>
+      <p class="text-xs text-zinc-400">Delete files uploaded under your token using the same <code class="text-zinc-200">X-API-Key</code> (or <code class="text-zinc-200">Authorization: Bearer</code>, <code class="text-zinc-200">?key=</code>, or matching <code class="text-zinc-200">delete_token</code>). Tokens can only delete their own uploaded files. Removes from Cloud storage and edge cache.</p>
       <pre class="bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-xs mono text-zinc-300 overflow-x-auto leading-relaxed"># cURL (Single or batch delete with X-API-Key)
 curl -X POST https://${domain}/api/delete \\
   -H "X-API-Key: YOUR_API_TOKEN" \\
@@ -5063,7 +5063,7 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
         <!-- Developer Integration Snippets -->
         <div class="token-card">
           <h3>Developer Upload &amp; Delete Examples</h3>
-          <p>Share these examples with developers so they can upload or delete files using their API token:</p>
+          <p>Share these examples with developers so they can upload or delete files using their API token (each token can only delete files uploaded under that same token):</p>
           <div style="background: #1f2328; color: #e6edf3; padding: 14px; border-radius: 8px; font-family: monospace; font-size: 12px; overflow-x: auto; margin-bottom: 10px;">
 # cURL (Upload any file: image, pdf, .bat, .txt, etc.)
 curl -X POST https://${domain}/api/upload \\

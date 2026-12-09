@@ -1038,6 +1038,18 @@ function multipartJsonResponse(data, status = 200) {
   });
 }
 
+async function apiKeyOwnerTag(apiKey) {
+  const raw = String(apiKey || 'open');
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+  return Array.from(new Uint8Array(buf)).slice(0, 4).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function isOwnedR2Key(r2Key, expectedTag) {
+  const parts = String(r2Key || '').split('_');
+  // Expected format: r2_<timestamp>_<8hex>_<slug>_...
+  return parts.length >= 4 && parts[0] === 'r2' && /^[0-9a-f]{8}$/.test(parts[2]) && parts[2] === expectedTag;
+}
+
 async function handleR2MultipartInit(request, env, domain) {
   try {
     let body = {};
@@ -1077,7 +1089,8 @@ async function handleR2MultipartInit(request, env, domain) {
     const deleteToken = crypto.randomUUID();
     const imageURL = `https://${reqDomain}/${slug}.${ext}`;
     const cleanFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const r2Key = `r2_${timestamp}_${slug}_${cleanFileName}`;
+    const ownerTag = await apiKeyOwnerTag(authCheck.key || '');
+    const r2Key = `r2_${timestamp}_${ownerTag}_${slug}_${cleanFileName}`;
 
     const multipartUpload = await env.R2_BUCKET.createMultipartUpload(r2Key, {
       httpMetadata: { contentType: mimeType },
@@ -1086,7 +1099,8 @@ async function handleR2MultipartInit(request, env, domain) {
         uploadedAt: new Date(timestamp).toISOString(),
         source: 'Developer API (R2 Multipart)',
         url: imageURL,
-        deleteToken: deleteToken
+        deleteToken: deleteToken,
+        apiKeyTag: ownerTag
       }
     });
 
@@ -1136,6 +1150,12 @@ async function handleR2MultipartPart(request, env) {
       }, 400);
     }
 
+    const expectedTag = await apiKeyOwnerTag(authCheck.key || '');
+    if (!isOwnedR2Key(r2Key, expectedTag)) {
+      return multipartJsonResponse({ success: false, error: 'Unauthorized: r2_key does not belong to this API token.' }, 403);
+    }
+
+    const maxPartBytes = 95 * 1024 * 1024;
     const contentType = request.headers.get('content-type') || '';
     let partData;
     if (contentType.includes('multipart/form-data')) {
@@ -1145,15 +1165,24 @@ async function handleR2MultipartPart(request, env) {
         return multipartJsonResponse({ success: false, error: 'Missing file chunk in form-data' }, 400);
       }
       partData = await partFile.arrayBuffer();
+      if (partData.byteLength > maxPartBytes) {
+        return multipartJsonResponse({ success: false, error: 'Chunk exceeds 95MB per-part limit.' }, 413);
+      }
     } else {
       const clHeader = request.headers.get('content-length');
       const contentLength = clHeader ? parseInt(clHeader, 10) : 0;
+      if (contentLength > maxPartBytes) {
+        return multipartJsonResponse({ success: false, error: 'Chunk exceeds 95MB per-part limit.' }, 413);
+      }
       if (request.body && contentLength > 0 && typeof FixedLengthStream === 'function') {
         const { readable, writable } = new FixedLengthStream(contentLength);
         request.body.pipeTo(writable).catch(() => {});
         partData = readable;
       } else {
         partData = await request.arrayBuffer();
+        if (partData.byteLength > maxPartBytes) {
+          return multipartJsonResponse({ success: false, error: 'Chunk exceeds 95MB per-part limit.' }, 413);
+        }
       }
     }
 
@@ -1201,6 +1230,11 @@ async function handleR2MultipartComplete(request, env, domain) {
       }, 400);
     }
 
+    const expectedTag = await apiKeyOwnerTag(authCheck.key || '');
+    if (!isOwnedR2Key(r2Key, expectedTag)) {
+      return multipartJsonResponse({ success: false, error: 'Unauthorized: r2_key does not belong to this API token.' }, 403);
+    }
+
     const normalizedParts = rawParts
       .map(p => ({
         partNumber: parseInt(p.partNumber ?? p.part_number ?? 0, 10),
@@ -1213,10 +1247,24 @@ async function handleR2MultipartComplete(request, env, domain) {
       return multipartJsonResponse({ success: false, error: 'No valid parts with part_number and etag provided.' }, 400);
     }
 
+    const fileName = String(body?.filename || body?.name || 'upload.bin').trim() || 'upload.bin';
+    const reqDomain = domain || new URL(request.url).hostname;
+    const ext = (fileName.includes('.') ? fileName.split('.').pop() : 'bin').toLowerCase() || 'bin';
+    const slug = body?.slug ? String(body.slug).replace(/[^a-zA-Z0-9_-]/g, '') : generateSlug();
+    const imageURL = (body?.url && String(body.url).startsWith(`https://${reqDomain}/`))
+      ? String(body.url)
+      : `https://${reqDomain}/${slug}.${ext}`;
+
+    if (env.DATABASE) {
+      const existingUrlRow = await env.DATABASE.prepare('SELECT url FROM media WHERE url = ?').bind(imageURL).first().catch(() => null);
+      if (existingUrlRow) {
+        return multipartJsonResponse({ success: false, error: 'Target URL already exists and cannot be overwritten.' }, 409);
+      }
+    }
+
     const multipartUpload = env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId);
     const completedObject = await multipartUpload.complete(normalizedParts);
 
-    const fileName = String(body?.filename || body?.name || 'upload.bin').trim() || 'upload.bin';
     const mimeType = String(body?.mime_type || body?.content_type || completedObject?.httpMetadata?.contentType || detectMimeType(fileName));
     const fileSize = Number(completedObject?.size || body?.size || 0);
     const multipartMaxMb = Number(authCheck.multipart_max_mb || 500);
@@ -1228,12 +1276,6 @@ async function handleR2MultipartComplete(request, env, domain) {
       }, 413);
     }
 
-    const reqDomain = domain || new URL(request.url).hostname;
-    const ext = (fileName.includes('.') ? fileName.split('.').pop() : 'bin').toLowerCase() || 'bin';
-    const slug = body?.slug ? String(body.slug).replace(/[^a-zA-Z0-9_-]/g, '') : generateSlug();
-    const imageURL = (body?.url && String(body.url).startsWith(`https://${reqDomain}/`))
-      ? String(body.url)
-      : `https://${reqDomain}/${slug}.${ext}`;
     const deleteToken = body?.delete_token || crypto.randomUUID();
     const timestamp = Date.now();
 
@@ -1278,6 +1320,11 @@ async function handleR2MultipartAbort(request, env) {
     const r2Key = body?.r2_key || body?.r2Key || urlObj.searchParams.get('r2_key');
     if (!uploadId || !r2Key || !String(r2Key).startsWith('r2_')) {
       return multipartJsonResponse({ success: false, error: 'Missing or invalid upload_id or r2_key.' }, 400);
+    }
+
+    const expectedTag = await apiKeyOwnerTag(authCheck.key || '');
+    if (!isOwnedR2Key(r2Key, expectedTag)) {
+      return multipartJsonResponse({ success: false, error: 'Unauthorized: r2_key does not belong to this API token.' }, 403);
     }
 
     const multipartUpload = env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId);
@@ -1637,8 +1684,9 @@ async function handleApiRegisterRequest(request, env, domain, USERNAME, PASSWORD
     const isBasicAuth = authenticate(request, USERNAME, PASSWORD);
     const keyCheck = await validateApiKey(request, env);
     if (!isBasicAuth && !keyCheck.valid) {
-      return new Response(JSON.stringify({ error: 'Unauthorized. Provide valid admin credentials or developer API key.' }), {
-        status: 401,
+      const failStatus = keyCheck.statusCode || 401;
+      return new Response(JSON.stringify({ error: keyCheck.error || 'Unauthorized. Provide valid admin credentials or developer API key.' }), {
+        status: failStatus,
         headers: { 'Content-Type': 'application/json' }
       });
     }
